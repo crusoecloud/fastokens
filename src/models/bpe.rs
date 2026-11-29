@@ -286,7 +286,6 @@ impl std::hash::Hasher for FxStrHasher {
 
 type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
 
-const FLAT_CACHE_BITS: usize = 16;
 const EMPTY_SLOT: u64 = 0;
 
 #[derive(Clone, Copy)]
@@ -299,8 +298,8 @@ struct CacheSlot {
     key_offset: u32,
 }
 
+/// One shard of the [`SharedCache`].
 struct FlatCache {
-    bpe_id: usize,
     mask: usize,
     max_load: usize,
     slots: Vec<CacheSlot>,
@@ -310,16 +309,10 @@ struct FlatCache {
 }
 
 impl FlatCache {
-    fn new() -> Self {
-        Self::with_bits(FLAT_CACHE_BITS)
-    }
-
-    /// A flat cache with `1 << bits` slots. The thread-local L1 uses
-    /// [`FLAT_CACHE_BITS`]; the shared-cache shards use fewer bits each.
+    /// A flat cache with `1 << bits` slots.
     fn with_bits(bits: usize) -> Self {
         let size = 1usize << bits;
         Self {
-            bpe_id: 0,
             mask: size - 1,
             max_load: size * 3 / 4,
             slots: vec![
@@ -597,6 +590,10 @@ struct LongCache {
     bytes: Vec<u8>,
     /// Token ids, referenced by `LongSlot::ioff/ilen`.
     ids: Vec<u32>,
+    /// Slots the table grows to at most, and bytes it holds at most, before it
+    /// clears instead.
+    max_slots: usize,
+    max_bytes: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -616,6 +613,10 @@ const LONG_CACHE_MAX_BYTES: usize = 32 << 20;
 
 impl LongCache {
     fn new() -> Self {
+        Self::with_limits(1 << LONG_CACHE_MAX_BITS, LONG_CACHE_MAX_BYTES)
+    }
+
+    fn with_limits(max_slots: usize, max_bytes: usize) -> Self {
         let cap = 1usize << LONG_CACHE_MIN_BITS;
         Self {
             mask: cap - 1,
@@ -623,7 +624,14 @@ impl LongCache {
             slots: HugeTable::new(cap, LongSlot::EMPTY),
             bytes: Vec::new(),
             ids: Vec::new(),
+            max_slots,
+            max_bytes,
         }
+    }
+
+    /// An empty cache with the same limits.
+    fn fresh(&self) -> Self {
+        Self::with_limits(self.max_slots, self.max_bytes)
     }
 
     fn clear(&mut self) {
@@ -706,7 +714,7 @@ impl LongCache {
     /// Insert a key known to be absent.
     #[inline]
     fn insert(&mut self, text: &[u8], hash: u64, ids: &[u32]) {
-        if self.bytes.len() + text.len() > LONG_CACHE_MAX_BYTES {
+        if self.bytes.len() + text.len() > self.max_bytes {
             self.clear();
         }
         if (self.len + 1) * 4 > self.slots.len() * 3 {
@@ -741,7 +749,7 @@ impl LongCache {
 
     #[cold]
     fn grow_or_clear(&mut self) {
-        if self.slots.len() >= (1usize << LONG_CACHE_MAX_BITS) {
+        if self.slots.len() >= self.max_slots {
             self.clear();
             return;
         }
@@ -796,10 +804,25 @@ struct PretokenCache {
     /// known not to be one: the `ignore_merges` fold probe is skipped. Cleared
     /// with the table.
     seeded: bool,
+    /// Slots the table grows to at most, before it clears instead.
+    max_cap: usize,
 }
 
 impl PretokenCache {
     fn new() -> Self {
+        Self::with_max_bits(PRETOKEN_CACHE_MAX_BITS)
+    }
+
+    /// A pool worker's general-path cache: kept at its first size, with a small
+    /// long-pretoken table (see [`TL_BPE_CACHE`]).
+    fn for_pool_worker() -> Self {
+        let mut cache = Self::with_max_bits(PRETOKEN_CACHE_MIN_BITS);
+        cache.long = LongCache::with_limits(1 << (LONG_CACHE_MIN_BITS + 2), 1 << 20);
+        cache
+    }
+
+    /// A cache that grows to at most `1 << max_bits` slots.
+    fn with_max_bits(max_bits: usize) -> Self {
         let cap = 1usize << PRETOKEN_CACHE_MIN_BITS;
         Self {
             bpe_id: 0,
@@ -811,6 +834,7 @@ impl PretokenCache {
             long: LongCache::new(),
             span_chunk: None,
             seeded: false,
+            max_cap: 1 << max_bits,
         }
     }
 
@@ -845,7 +869,7 @@ impl PretokenCache {
                 self.spill.reserve(SPILL_COPY);
                 self.seeded = true;
                 if self.long.slots.len() > (1usize << LONG_CACHE_MIN_BITS) {
-                    self.long = LongCache::new();
+                    self.long = self.long.fresh();
                 } else {
                     self.long.clear();
                 }
@@ -853,7 +877,9 @@ impl PretokenCache {
             None if self.cap > (1usize << PRETOKEN_CACHE_MIN_BITS)
                 || self.long.slots.len() > (1usize << LONG_CACHE_MIN_BITS) =>
             {
+                let (max_cap, long) = (self.max_cap, self.long.fresh());
                 *self = Self::new();
+                (self.max_cap, self.long) = (max_cap, long);
             }
             None => self.clear(),
         }
@@ -928,6 +954,17 @@ impl PretokenCache {
         }
     }
 
+    /// [`Self::get`] given the key's [`LongCache::hash`] (used if it is long).
+    #[inline(always)]
+    fn get_long_hashed(&self, key: &str, long_hash: u64, out: &mut Vec<u32>) -> bool {
+        let b = key.as_bytes();
+        match Self::pack_key(b) {
+            Some(k) => self.get_by_key(k, Self::hash(k), out),
+            None if b.len() > 15 => self.long.get(b, long_hash, out),
+            None => false,
+        }
+    }
+
     #[inline(always)]
     fn get_by_key(&self, k: u128, hash: u64, out: &mut Vec<u32>) -> bool {
         self.get_or_vacancy(k, hash, out).is_ok()
@@ -949,7 +986,16 @@ impl PretokenCache {
             if e.key == k {
                 let len = e.len as usize;
                 if len <= PT_INLINE {
-                    out.extend_from_slice(unsafe { e.v.get_unchecked(..len) });
+                    // All `PT_INLINE` lanes stored, the length advanced by `len`: a
+                    // fixed-size copy where `extend_from_slice` is a `memmove` call.
+                    out.reserve(PT_INLINE);
+                    // SAFETY: `PT_INLINE` ids fit past `out.len()` (reserved), and
+                    // the first `len` are initialized before the length covers them.
+                    unsafe {
+                        let dst = out.as_mut_ptr().add(out.len());
+                        std::ptr::copy_nonoverlapping(e.v.as_ptr(), dst, PT_INLINE);
+                        out.set_len(out.len() + len);
+                    }
                 } else {
                     let o = e.v[0] as usize;
                     out.extend_from_slice(unsafe { self.spill.get_unchecked(o..o + len) });
@@ -1102,7 +1148,7 @@ impl PretokenCache {
     fn grow_or_clear(&mut self) {
         #[cfg(feature = "diag")]
         let _g = GrowTimer(std::time::Instant::now());
-        if self.cap >= (1usize << PRETOKEN_CACHE_MAX_BITS) {
+        if self.cap >= self.max_cap {
             self.clear();
             return;
         }
@@ -1257,12 +1303,61 @@ impl SharedPretokenCache {
 thread_local! {
     pub static DIAG: std::cell::Cell<[u64; 6]> = const { std::cell::Cell::new([0; 6]) };
     pub static DIAG_T: std::cell::Cell<[u64; 8]> = const { std::cell::Cell::new([0; 8]) };
-    static TL_BPE_CACHE: RefCell<FlatCache> = RefCell::new(FlatCache::new());
+    /// The general path's word cache. Capped well below the fused path's, and
+    /// on the pool's workers kept small (its long-pretoken table too): they take
+    /// whatever part of whatever text comes, and tables grown on one text would
+    /// make every probe of the next a miss to memory.
+    static TL_BPE_CACHE: RefCell<PretokenCache> = RefCell::new(if crate::fanout::is_pool_worker() {
+        PretokenCache::for_pool_worker()
+    } else {
+        PretokenCache::with_max_bits(GENERAL_CACHE_MAX_BITS)
+    });
     static TL_FUSED_CACHE: RefCell<PretokenCache> = RefCell::new(PretokenCache::new());
+    /// Texts [`Bpe::cached_into`] was asked for, for caching only repeats.
+    static TL_SEEN_TEXTS: RefCell<SeenTexts> = RefCell::new(SeenTexts::new());
     /// Seeded caches of models this thread used before the one bound in
     /// `TL_FUSED_CACHE`, most recently used first (see [`Bpe::bind_cache`]).
     static TL_PARKED_CACHES: RefCell<Vec<PretokenCache>> = const { RefCell::new(Vec::new()) };
 }
+
+/// Which texts a thread has seen lately, by hash: one bit each, false positives
+/// (a text taken for seen) only costing a probe and an insert sooner. Cleared
+/// once an eighth of its bits are set, so it remembers the last few thousand.
+struct SeenTexts {
+    bits: Box<[u64]>,
+    set: usize,
+}
+
+impl SeenTexts {
+    const BITS: usize = 1 << 16;
+
+    fn new() -> Self {
+        Self {
+            bits: vec![0; Self::BITS / 64].into_boxed_slice(),
+            set: 0,
+        }
+    }
+
+    /// Mark the text of `hash` seen; whether it already was.
+    #[inline(always)]
+    fn saw(&mut self, hash: u64) -> bool {
+        let i = (hash >> (64 - Self::BITS.trailing_zeros())) as usize;
+        let (word, bit) = (i / 64, 1u64 << (i % 64));
+        if self.bits[word] & bit != 0 {
+            return true;
+        }
+        if self.set >= Self::BITS / 8 {
+            self.bits.fill(0);
+            self.set = 0;
+        }
+        self.bits[word] |= bit;
+        self.set += 1;
+        false
+    }
+}
+
+/// Most slots of the general path's word cache, [`TL_BPE_CACHE`].
+const GENERAL_CACHE_MAX_BITS: usize = 18;
 
 /// Seeded pretoken caches a thread keeps for models besides its current one.
 const PARKED_CACHES: usize = 3;
@@ -1291,9 +1386,13 @@ struct SharedCache {
 
 impl SharedCache {
     fn new() -> Self {
+        Self::with_shard_bits(SHARED_SHARD_BITS)
+    }
+
+    fn with_shard_bits(bits: usize) -> Self {
         Self {
             shards: (0..CACHE_SHARDS)
-                .map(|_| Mutex::new(FlatCache::with_bits(SHARED_SHARD_BITS)))
+                .map(|_| Mutex::new(FlatCache::with_bits(bits)))
                 .collect(),
         }
     }
@@ -1319,6 +1418,50 @@ impl SharedCache {
             .lock()
             .unwrap()
             .insert(key, ids);
+    }
+}
+
+/// What [`Bpe::shared_cached_into`] keeps: [`SeenTexts`] shared by the pool's
+/// threads, and the texts' ids.
+struct SharedTexts {
+    seen: Box<[AtomicU64]>,
+    set: AtomicUsize,
+    cache: SharedCache,
+}
+
+/// Slot bits per shard of a [`SharedTexts`] cache: 64 shards x 1024 slots.
+const SHARED_TEXT_SHARD_BITS: usize = 10;
+
+impl SharedTexts {
+    fn new() -> Self {
+        Self {
+            seen: (0..SeenTexts::BITS / 64)
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+            set: AtomicUsize::new(0),
+            cache: SharedCache::with_shard_bits(SHARED_TEXT_SHARD_BITS),
+        }
+    }
+
+    /// [`SeenTexts::saw`] across threads. Races only lose a bit (a repeat taken
+    /// for new, cached a sighting later) or clear the filter early. New texts
+    /// are counted one in 64 (by their hash), 64 at a time: one shared counter
+    /// bumped by every thread for every text was a contended line.
+    #[inline]
+    fn saw(&self, hash: u64) -> bool {
+        let i = (hash >> (64 - SeenTexts::BITS.trailing_zeros())) as usize;
+        let (word, bit) = (&self.seen[i / 64], 1u64 << (i % 64));
+        if word.load(Ordering::Relaxed) & bit != 0 {
+            return true;
+        }
+        if (hash >> 8) & 63 == 0 && self.set.fetch_add(64, Ordering::Relaxed) >= SeenTexts::BITS / 8
+        {
+            for w in self.seen.iter() {
+                w.store(0, Ordering::Relaxed);
+            }
+            self.set.store(0, Ordering::Relaxed);
+        }
+        word.fetch_or(bit, Ordering::Relaxed) & bit != 0
     }
 }
 
@@ -2354,6 +2497,8 @@ pub struct Bpe {
     /// Longest token in bytes: a longer word is never one token.
     max_token_len: usize,
     shared_cache: SharedCache,
+    /// Texts cached whole by the pool's jobs (lazy; see [`Bpe::shared_cached_into`]).
+    shared_texts: OnceLock<SharedTexts>,
     /// Cross-thread second level of the fused path's pretoken cache (lazy).
     shared_pt: OnceLock<SharedPretokenCache>,
     /// The fused path's pretoken-cache seed (lazy; `None`: nothing to seed).
@@ -2796,6 +2941,7 @@ impl Bpe {
             max_token_len,
             shared_cache: SharedCache::new(),
             shared_pt: OnceLock::new(),
+            shared_texts: OnceLock::new(),
             pt_seed: OnceLock::new(),
             id_to_token,
             token_to_id: {
@@ -3298,6 +3444,7 @@ impl Bpe {
             long: LongCache::new(),
             span_chunk: None,
             seeded: false,
+            max_cap: 1 << PRETOKEN_CACHE_MAX_BITS,
         };
         let mut ids = Vec::new();
         for (raw, n) in &raws {
@@ -3474,18 +3621,9 @@ impl Bpe {
             return self.merge_all_encoded_into(input, out);
         }
 
-        // Whole-word shortcut. Not with word affixes: the word's own vocab
-        // entry lacks them (`ab` is not `ab</w>`). A word longer than every
-        // token skips the automaton's scan of it.
-        if !self.has_word_affixes()
-            && input.len() <= self.max_token_len
-            && let Some(token) = self.next_match(input)
-            && self.token_lens[token as usize] as usize == input.len()
-        {
-            out.push(token);
-            return Ok(());
-        }
-
+        // This thread's word cache first: a repeated word is one probe of one
+        // cache line, where the whole-word test below walks the vocab automaton
+        // a byte at a time (with cold caches, a miss nearly every byte).
         let bpe_id = self.id;
         let hit = TL_BPE_CACHE.with(|c| {
             let c = c.borrow();
@@ -3498,47 +3636,106 @@ impl Bpe {
             return Ok(());
         }
 
+        // Whole-word shortcut. Not with word affixes: the word's own vocab
+        // entry lacks them (`ab` is not `ab</w>`). A word longer than every
+        // token skips the automaton's scan of it. Cached too, so its repeats
+        // take the probe above.
+        if !self.has_word_affixes()
+            && input.len() <= self.max_token_len
+            && let Some(token) = self.next_match(input)
+            && self.token_lens[token as usize] as usize == input.len()
+        {
+            out.push(token);
+            self.cache_word(input, &[token]);
+            return Ok(());
+        }
+
         let start = out.len();
         if self.shared_cache.get_into(input, out) {
-            TL_BPE_CACHE.with(|c| {
-                let mut c = c.borrow_mut();
-                if c.bpe_id != bpe_id {
-                    c.bpe_id = bpe_id;
-                    c.clear();
-                }
-                c.insert(input, &out[start..]);
-            });
+            self.cache_word(input, &out[start..]);
             return Ok(());
         }
 
         self.merge_all_encoded_into(input, out)?;
 
         let ids = &out[start..];
-        TL_BPE_CACHE.with(|c| {
-            let mut c = c.borrow_mut();
-            if c.bpe_id != bpe_id {
-                c.bpe_id = bpe_id;
-                c.clear();
-            }
-            c.insert(input, ids);
-        });
+        self.cache_word(input, ids);
         self.shared_cache.insert(input, ids);
 
         Ok(())
     }
 
+    /// Cache `ids` as `input`'s in this thread's word cache, bound to this
+    /// model first if it holds another's.
+    #[inline(always)]
+    fn cache_word(&self, input: &str, ids: &[u32]) {
+        TL_BPE_CACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.bpe_id != self.id {
+                c.reset_for(self.id, None);
+            }
+            c.insert(input, ids);
+        });
+    }
+
     /// Append `input`'s cached ids to `out`, as [`Self::tokenize_into`] would
-    /// produce them, if they are in this thread's word cache; `false` (nothing appended)
-    /// otherwise, and always with dropout.
-    pub(crate) fn cached_into(&self, input: &str, out: &mut Vec<u32>) -> bool {
+    /// produce them, if they are in this thread's word cache (`Ok`). Otherwise
+    /// (nothing appended), whether to [`Self::insert_cached`] them once
+    /// computed: a text cached whole (a split, or lines of one) is looked up
+    /// and cached only from the second time this thread sees it, so text that
+    /// never repeats costs one hash, and no probe of the cache or insert into
+    /// it. Never with dropout.
+    pub(crate) fn cached_into(
+        &self,
+        input: &str,
+        out: &mut Vec<u32>,
+    ) -> std::result::Result<(), bool> {
         if self.has_dropout() {
-            return false;
+            return Err(false);
+        }
+        let hash = LongCache::hash(input.as_bytes());
+        if !TL_SEEN_TEXTS.with(|s| s.borrow_mut().saw(hash)) {
+            return Err(false);
         }
         let bpe_id = self.id;
-        TL_BPE_CACHE.with(|c| {
+        let hit = TL_BPE_CACHE.with(|c| {
             let c = c.borrow();
-            c.bpe_id == bpe_id && c.get(input, out)
-        })
+            c.bpe_id == bpe_id && c.get_long_hashed(input, hash, out)
+        });
+        if hit { Ok(()) } else { Err(true) }
+    }
+
+    /// [`Self::cached_into`] for the pool's jobs, which land on different
+    /// threads from call to call: their texts are cached in one table all the
+    /// threads share, from the second time any of them sees a text.
+    pub(crate) fn shared_cached_into(
+        &self,
+        input: &str,
+        out: &mut Vec<u32>,
+    ) -> std::result::Result<(), bool> {
+        if self.has_dropout() {
+            return Err(false);
+        }
+        let texts = self.shared_texts.get_or_init(SharedTexts::new);
+        if !texts.saw(LongCache::hash(input.as_bytes())) {
+            return Err(false);
+        }
+        if texts.cache.get_into(input, out) {
+            Ok(())
+        } else {
+            Err(true)
+        }
+    }
+
+    /// Cache `ids` as `input`'s for [`Self::shared_cached_into`], which must be
+    /// what [`Self::tokenize_into`] gives for it.
+    pub(crate) fn insert_shared(&self, input: &str, ids: &[u32]) {
+        if !self.has_dropout() {
+            self.shared_texts
+                .get_or_init(SharedTexts::new)
+                .cache
+                .insert(input, ids);
+        }
     }
 
     /// Cache `ids` as `input`'s, which must be what [`Self::tokenize_into`]
@@ -3549,15 +3746,7 @@ impl Bpe {
         if self.has_dropout() {
             return;
         }
-        let bpe_id = self.id;
-        TL_BPE_CACHE.with(|c| {
-            let mut c = c.borrow_mut();
-            if c.bpe_id != bpe_id {
-                c.bpe_id = bpe_id;
-                c.clear();
-            }
-            c.insert(input, ids);
-        });
+        self.cache_word(input, ids);
     }
 
     /// Priority-queue BPE merge on already-encoded (ByteLevel) text.
@@ -5401,6 +5590,7 @@ impl Clone for Bpe {
             max_token_len: self.max_token_len,
             shared_cache: SharedCache::new(),
             shared_pt: OnceLock::new(),
+            shared_texts: OnceLock::new(),
             pt_seed: self.pt_seed.clone(),
             id_to_token: self.id_to_token.clone(),
             token_to_id: self.token_to_id.clone(),
@@ -5464,6 +5654,33 @@ impl PartialEq for Bpe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A text is new on its first sighting and seen after, in both filters;
+    /// a filter clears once an eighth of its bits are set, so it forgets.
+    #[test]
+    fn seen_texts_remember_recent_texts() {
+        let hash = |k: u64| LongCache::hash(&k.to_le_bytes());
+        let (mut local, shared) = (SeenTexts::new(), SharedTexts::new());
+        for k in 0..100 {
+            assert!(!local.saw(hash(k)), "{k}");
+            assert!(local.saw(hash(k)), "{k}");
+            assert!(!shared.saw(hash(k)), "{k}");
+            assert!(shared.saw(hash(k)), "{k}");
+        }
+        let mut local = SeenTexts::new();
+        local.saw(hash(0));
+        let mut k = 1;
+        loop {
+            let before = local.set;
+            local.saw(hash(k));
+            k += 1;
+            if local.set < before {
+                break;
+            }
+        }
+        assert!(k as usize <= SeenTexts::BITS / 4, "cleared after {k} texts");
+        assert!(!local.saw(hash(0)));
+    }
 
     /// The shared pretoken cache never returns a torn entry: under concurrent
     /// writers overwriting colliding slots, every hit holds exactly the ids that

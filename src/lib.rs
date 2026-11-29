@@ -1905,28 +1905,49 @@ impl Tokenizer {
             cut_long_splits_at_bigrams(&mut pts, table);
             // In an input short enough to tokenize on one thread, a split is
             // also cached whole, so a repeat costs one lookup rather than one
-            // per piece: Gemma's splits are the lines between its newline
+            // per piece: Gemma 2's splits are the lines between its newline
             // tokens. Its pieces' ids are what the model gives for it, the cut
-            // being output-preserving. A long input's lines would only churn the
-            // pool threads' caches.
+            // being output-preserving. A longer split (Gemma 4 has no newline
+            // tokens: its splits are whole inputs) is cached a line at a time,
+            // its lines ending where it is cut too. A long input runs on the
+            // pool, whose jobs land on different threads from call to call: its
+            // lines are cached where all the threads share them.
             let cache_splits = pts.buffer().len() < SPLIT_CACHE_MAX_INPUT;
             let char_pairs = self.model.char_pairs();
+            let pieces_into = |text: &str, out: &mut Vec<u32>| {
+                let cached = if text.len() > SPLIT_CACHE_MAX_BYTES {
+                    Err(false)
+                } else if cache_splits {
+                    self.model.cached_into(text, out)
+                } else {
+                    self.model.shared_cached_into(text, out)
+                };
+                let insert = match cached {
+                    Ok(()) => return Ok(()),
+                    Err(insert) => insert,
+                };
+                let (start, mut pieces) = (out.len(), 0);
+                for_each_bigram_piece(text, table, char_pairs, |piece| {
+                    pieces += 1;
+                    self.model.tokenize_into(piece, out)
+                })?;
+                // A text that is one piece was cached (or is one token).
+                if insert && pieces > 1 {
+                    let ids = &out[start..];
+                    if cache_splits {
+                        self.model.insert_cached(text, ids);
+                    } else {
+                        self.model.insert_shared(text, ids);
+                    }
+                }
+                Ok(())
+            };
             return pts
                 .tokenize(|text, out| {
-                    let cache_whole = cache_splits && text.len() <= SPLIT_CACHE_MAX_BYTES;
-                    if cache_whole && self.model.cached_into(text, out) {
-                        return Ok(());
+                    if text.len() <= SPLIT_CACHE_MAX_BYTES {
+                        return pieces_into(text, out);
                     }
-                    let (start, mut pieces) = (out.len(), 0);
-                    for_each_bigram_piece(text, table, char_pairs, |piece| {
-                        pieces += 1;
-                        self.model.tokenize_into(piece, out)
-                    })?;
-                    // A split that is one piece was cached (or is one token).
-                    if cache_whole && pieces > 1 {
-                        self.model.insert_cached(text, &out[start..]);
-                    }
-                    Ok(())
+                    for_each_line_chunk(text, table, |line| pieces_into(line, out))
                 })
                 .map_err(Error::Model);
         }
@@ -2479,6 +2500,11 @@ const NORMALIZE_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Longest text split cached whole on the vocab-splitting path.
 const SPLIT_CACHE_MAX_BYTES: usize = 4096;
+/// A longer line of a split cached a line at a time is cut at the first cut past
+/// this many bytes.
+const LINE_CHUNK_BYTES: usize = 1024;
+/// A split cached a line at a time is cached in chunks of lines at least this long.
+const LINE_CHUNK_MIN: usize = 256;
 /// Inputs shorter than this (tokenized on one thread) cache their splits whole.
 const SPLIT_CACHE_MAX_INPUT: usize = 64 * 1024;
 
@@ -2486,6 +2512,44 @@ const SPLIT_CACHE_MAX_INPUT: usize = 64 * 1024;
 const BIGRAM_PARALLEL_MIN: usize = 64 * 1024;
 /// About how many bytes each up-front cut of a long split leaves.
 const BIGRAM_CHUNK_BYTES: usize = 32 * 1024;
+
+/// Call `f` on consecutive chunks of `text` that each end where it is cut (see
+/// [`bigram_cut`]), so each tokenizes as its own pieces do: after a line break
+/// where there is a cut, so that a text's chunks repeat with its lines, or else
+/// at the first cut past [`LINE_CHUNK_BYTES`].
+fn for_each_line_chunk<E>(
+    text: &str,
+    bigram_table: &models::bpe::BigramBridgeTable,
+    mut f: impl FnMut(&str) -> Result<(), E>,
+) -> Result<(), E> {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() {
+        let limit = (start + LINE_CHUNK_BYTES).min(bytes.len());
+        // A break at `from` ends a chunk of at least `min` bytes.
+        let mut from = (start + LINE_CHUNK_MIN - 1).min(limit);
+        let end = loop {
+            match memchr::memchr(b'\n', &bytes[from..limit]) {
+                Some(k) => {
+                    let at = from + k + 1;
+                    // In a run of line breaks, the cut is after the last.
+                    if at >= bytes.len() || bigram_cut(bytes, at, bigram_table) {
+                        break at;
+                    }
+                    from = at;
+                }
+                None => {
+                    break (limit..bytes.len())
+                        .find(|&i| bigram_cut(bytes, i, bigram_table))
+                        .unwrap_or(bytes.len());
+                }
+            }
+        };
+        f(&text[start..end])?;
+        start = end;
+    }
+    Ok(())
+}
 
 /// Whether to split before byte `i`: the pair `bytes[i - 1]`, `bytes[i]` never
 /// appears in the vocab, and `i` is a char boundary.
