@@ -16,7 +16,9 @@ identical: the splits move token boundaries, so they cannot be skipped.
 
 from __future__ import annotations
 
+import inspect
 import re
+import sys
 from collections.abc import Iterable, Iterator
 from typing import Any
 
@@ -108,6 +110,23 @@ class _TiktokenEncoder:
         )
 
 
+def _matches_signature(original, replacement) -> bool:
+    """Require the same call interface, ignoring type annotations."""
+    try:
+        if sys.version_info >= (3, 14):
+            from annotationlib import Format
+
+            actual = inspect.signature(original, follow_wrapped=False, annotation_format=Format.STRING)
+        else:
+            actual = inspect.signature(original, follow_wrapped=False)
+        expected = inspect.signature(replacement)
+    except (TypeError, ValueError):
+        return False
+    return tuple(p.replace(annotation=inspect.Parameter.empty) for p in actual.parameters.values()) == tuple(
+        p.replace(annotation=inspect.Parameter.empty) for p in expected.parameters.values()
+    )
+
+
 def accelerate_tiktoken_tokenizer(tokenizer: Any) -> bool:
     """Route a tiktoken text-piece tokenizer's encoding through fastokens.
 
@@ -120,8 +139,8 @@ def accelerate_tiktoken_tokenizer(tokenizer: Any) -> bool:
     bound methods of a :class:`_TiktokenEncoder`, so the tokenizer can still be
     pickled and deep-copied, and copies stay accelerated.
 
-    Returns whether the tokenizer was accelerated; a tokenizer without this
-    interface, or whose vocabulary fastokens cannot load, is left unchanged.
+    Returns whether the tokenizer was accelerated; a tokenizer without matching
+    method signatures, or whose vocabulary fastokens cannot load, is left unchanged.
     """
     if getattr(tokenizer, "_fastokens_tiktoken", None) is not None:
         return True
@@ -133,6 +152,12 @@ def accelerate_tiktoken_tokenizer(tokenizer: Any) -> bool:
         type(tokenizer).pat_str,
         dict(tokenizer.model._special_tokens),
     )
+    chat_encoder = getattr(tokenizer, "_encode_chat_segments", None)
+    if not _matches_signature(tokenizer._encode_text_piece, encoder.encode_text_piece):
+        return False
+    if callable(chat_encoder) and not _matches_signature(chat_encoder, encoder.encode_chat_segments):
+        return False
+
     try:
         encoder._tokenizer()
     except Exception as e:  # noqa: BLE001 - keep the original encoder on any load failure
@@ -141,6 +166,6 @@ def accelerate_tiktoken_tokenizer(tokenizer: Any) -> bool:
 
     tokenizer._fastokens_tiktoken = encoder
     tokenizer._encode_text_piece = encoder.encode_text_piece
-    if callable(getattr(tokenizer, "_encode_chat_segments", None)):
+    if callable(chat_encoder):
         tokenizer._encode_chat_segments = encoder.encode_chat_segments
     return True

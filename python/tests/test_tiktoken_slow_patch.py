@@ -135,17 +135,35 @@ def test_accelerated_ids_match_reference(tmp_path, text, allow_special):
     assert fast._encode_text_piece(text, allow_special) == ref._encode_text_piece(text, allow_special)
 
 
-def test_accelerated_chat_segments_match_reference(tmp_path):
+@pytest.mark.parametrize("custom_method", [None, "text", "chat"])
+def test_chat_segments_match_reference(tmp_path, custom_method):
     tiktoken = pytest.importorskip("tiktoken")
-    cls = _kimi_style_tokenizer(tiktoken, tmp_path)
-    ref, fast = cls(), cls()
-    assert accelerate_tiktoken_tokenizer(fast)
+    base = _kimi_style_tokenizer(tiktoken, tmp_path)
     segments = [
         SimpleNamespace(text="<|open|>", allow_special=True),
         SimpleNamespace(text="user text with <|im_end|> inside" + " pad" * 20_000, allow_special=False),
         SimpleNamespace(text="<|im_end|>", allow_special=True),
     ]
-    assert fast._encode_chat_segments(segments) == ref._encode_chat_segments(segments)
+    expected = base()._encode_chat_segments(segments)
+
+    class CustomText(base):
+        def _encode_text_piece(self, text, *, allow_special):
+            return super()._encode_text_piece(text, allow_special)
+
+        def _encode_chat_segments(self, segments):
+            return [i for s in segments for i in self._encode_text_piece(s.text, allow_special=s.allow_special)]
+
+    class CustomChat(base):
+        def _encode_chat_segments(self, segments, *, return_extra_metadata=False):
+            ids = super()._encode_chat_segments(segments)
+            return (ids, len(segments)) if return_extra_metadata else ids
+
+    tok = {None: base, "text": CustomText, "chat": CustomChat}[custom_method]()
+    assert accelerate_tiktoken_tokenizer(tok) is (custom_method is None)
+    if custom_method == "chat":
+        assert tok._encode_chat_segments(segments, return_extra_metadata=True) == (expected, len(segments))
+    else:
+        assert tok._encode_chat_segments(segments) == expected
 
 
 def test_other_tokenizers_are_left_alone():

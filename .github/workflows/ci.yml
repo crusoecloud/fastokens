@@ -103,12 +103,12 @@ jobs:
       - name: Build and install wheel
         run: maturin build --release --out dist && pip install dist/*.whl
 
-      - name: Install transformers ${{ matrix.transformers }} and pytest
-        run: pip install transformers==${{ matrix.transformers }} pytest
+      - name: Install transformers ${{ matrix.transformers }} and test dependencies
+        run: pip install transformers==${{ matrix.transformers }} pytest tiktoken
 
       - name: Test patch_transformers and HF parity
         run: >-
           pytest python/tests/test_patch_transformers.py python/tests/test_add_tokens.py
           python/tests/test_hf_parity.py python/tests/test_decode_sanitize.py
           python/tests/test_batch_thread_safety.py
-          python/tests/test_tiktoken_slow_patch.py::test_patch_wraps_and_restores_slow_from_pretrained -v
+          python/tests/test_tiktoken_slow_patch.py -v
