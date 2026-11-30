@@ -62,6 +62,8 @@ def patch_transformers(
     pcre2_depth_limit: int | None = None,
     pcre2_heap_limit: int | None = None,
     pcre2_max_jit_stack_size: int | None = None,
+    *,
+    patch_slow_tokenizers: bool = True,
 ) -> None:
     """
     Monkey-patch ``tokenizers.Tokenizer`` so that the
@@ -83,6 +85,11 @@ def patch_transformers(
 
     PCRE2 resource limits can be supplied to guard against tokenizer regexes
     with pathological backtracking on adversarial input.
+
+    Set ``patch_slow_tokenizers=False`` to keep slow tiktoken-backed
+    tokenizers' original encoding methods, including any custom splitting
+    or chat behavior, while still patching fast tokenizer backends. Set this
+    on the first patch call; call ``unpatch_transformers()`` before reconfiguring.
     """
     global _patched
     if _patched:
@@ -153,7 +160,8 @@ def patch_transformers(
     # These never build a tokenizers backend, so the hooks above miss them.
     # Wrap from_pretrained on the slow base class and route tokenizers that
     # encode through ``_encode_text_piece`` over a tiktoken model to fastokens.
-    _patch_slow_tiktoken_tokenizers()
+    if patch_slow_tokenizers:
+        _patch_slow_tiktoken_tokenizers()
 
     # Replace tokenizers.decoders.DecodeStream so that vLLM's
     # FastIncrementalDetokenizer receives a stream that accepts our

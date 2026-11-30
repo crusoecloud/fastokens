@@ -60,6 +60,8 @@ tokens = tokenizer("Hello, world!")
 assert tokens["input_ids"] == [22177, 1044, 4304, 1033]
 ```
 
+Pass `patch_slow_tokenizers=False` to `patch_transformers` to preserve custom slow tiktoken-backed encoders while still patching fast tokenizer backends.
+
 #### Extending the vocabulary
 
 `add_tokens` / `add_special_tokens` work as they do on a `tokenizers` backend,
