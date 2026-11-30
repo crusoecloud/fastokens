@@ -153,7 +153,8 @@ def test_other_tokenizers_are_left_alone():
     assert not accelerate_tiktoken_tokenizer(plain)
 
 
-def test_patch_wraps_and_restores_slow_from_pretrained():
+@pytest.mark.parametrize("patch_slow_tokenizers", [True, False])
+def test_patch_wraps_and_restores_slow_from_pretrained(patch_slow_tokenizers):
     pytest.importorskip("transformers")
     import fastokens
 
@@ -163,8 +164,8 @@ def test_patch_wraps_and_restores_slow_from_pretrained():
         from transformers.tokenization_utils import PreTrainedTokenizer as slow_cls
 
     try:
-        fastokens.patch_transformers()
-        assert "from_pretrained" in slow_cls.__dict__
+        fastokens.patch_transformers(patch_slow_tokenizers=patch_slow_tokenizers)
+        assert ("from_pretrained" in slow_cls.__dict__) is patch_slow_tokenizers
     finally:
         fastokens.unpatch_transformers()
     assert "from_pretrained" not in slow_cls.__dict__

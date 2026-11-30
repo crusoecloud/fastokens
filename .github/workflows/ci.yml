@@ -110,4 +110,5 @@ jobs:
         run: >-
           pytest python/tests/test_patch_transformers.py python/tests/test_add_tokens.py
           python/tests/test_hf_parity.py python/tests/test_decode_sanitize.py
-          python/tests/test_batch_thread_safety.py -v
+          python/tests/test_batch_thread_safety.py
+          python/tests/test_tiktoken_slow_patch.py::test_patch_wraps_and_restores_slow_from_pretrained -v
