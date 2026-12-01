@@ -2622,14 +2622,11 @@ impl Bpe {
         let vocab_r: std::collections::BTreeMap<u32, &str> =
             vocab.iter().map(|(s, &id)| (id, s.as_str())).collect();
 
+        // Some vocabularies skip IDs (Yi-1.5 has no 3-5 or 9-13). HF accepts
+        // that; a skipped ID is never produced, so it gets an empty placeholder.
         let id_to_token: Vec<String> = (0..=*vocab_r.keys().max().unwrap())
-            .map(|t| {
-                vocab_r
-                    .get(&t)
-                    .ok_or_else(|| format!("non-contiguous tokens - token {t} is missing"))
-                    .map(|s| s.to_string())
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            .map(|t| vocab_r.get(&t).map_or_else(String::new, |s| s.to_string()))
+            .collect();
 
         let max_token = vocab_r.keys().max().copied().unwrap();
 
@@ -2659,15 +2656,15 @@ impl Bpe {
 
         let token_lens: Vec<u16> = (0..=max_token)
             .map(|t| {
-                u16::try_from(vocab_r[&t].len())
-                    .map_err(|_| format!("token {t} length {} exceeds u16::MAX", vocab_r[&t].len()))
+                let len = id_to_token[t as usize].len();
+                u16::try_from(len).map_err(|_| format!("token {t} length {len} exceeds u16::MAX"))
             })
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let max_token_len = token_lens.iter().copied().max().unwrap_or(0) as usize;
 
         let next_prefix_map: Vec<TokenId> = (0..=max_token)
             .map(|token| {
-                let token_str = &vocab_r[&token];
+                let token_str = id_to_token[token as usize].as_str();
                 let Some((last_char_start, _)) = token_str.char_indices().next_back() else {
                     return INVALID_TOKEN;
                 };
@@ -6076,6 +6073,21 @@ mod tests {
         assert_eq!(parked(), ids);
         assert_eq!(encode(&models[0], "abcdab"), vec![6, 4]);
         assert_eq!(bound().0, models[0].id);
+    }
+
+    #[test]
+    fn vocab_with_skipped_ids_builds() {
+        // Yi-1.5 has no tokens at some IDs; HF loads it, so must we.
+        let vocab: Vocab = [("a", 0), ("b", 3), ("ab", 5)]
+            .into_iter()
+            .map(|(s, id)| (s.to_string(), id))
+            .collect();
+        let merges = vec![Value::String("a b".into())];
+        let merge_map = parse_merges(&vocab, &merges, 0).unwrap();
+        let bpe = Bpe::new(&vocab, merge_map).unwrap();
+
+        assert_eq!(bpe.tokenize("ab").unwrap(), vec![5]);
+        assert_eq!(bpe.tokenize("ba").unwrap(), vec![3, 0]);
     }
 
     #[test]
