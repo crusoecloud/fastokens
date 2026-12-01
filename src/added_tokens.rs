@@ -146,8 +146,12 @@ impl AddedTokens {
 
         let mut content_to_id = HashMap::with_capacity(configs.len());
 
+        // Some files list the same added token twice (Yi-1.5 repeats
+        // `<fim_suffix>`); HF keeps one, and the automata reject duplicate patterns.
+        let mut seen = HashSet::with_capacity(configs.len());
         let patterns: Vec<(&str, u32)> = configs
             .iter()
+            .filter(|c| seen.insert((c.id, c.content.as_str())))
             .map(|c| {
                 token_lens[c.id as usize] = c.content.len();
                 flags[c.id as usize] = MatchFlags {
@@ -848,6 +852,20 @@ mod tests {
     fn empty_configs() {
         let result = AddedTokens::from_configs(&[]).unwrap();
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn duplicate_entry_is_kept_once() {
+        let configs = vec![
+            make_config(16, "<fim_suffix>"),
+            make_config(16, "<fim_suffix>"),
+        ];
+        let at = AddedTokens::from_configs(&configs).unwrap().unwrap();
+        let segs = at.split("a<fim_suffix>b");
+        assert_eq!(
+            segs,
+            vec![Segment::Text("a"), Segment::Token(16), Segment::Text("b")]
+        );
     }
 
     #[test]
