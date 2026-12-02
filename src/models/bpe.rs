@@ -5374,7 +5374,11 @@ impl Bpe {
     }
 
     pub fn id_to_token(&self, id: u32) -> Option<&str> {
-        self.id_to_token.get(id as usize).map(String::as_str)
+        // Skipped IDs hold an empty placeholder; like HF, they have no token.
+        self.id_to_token
+            .get(id as usize)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
     }
 
     pub fn token_to_id(&self, token: &str) -> Option<u32> {
@@ -6088,6 +6092,10 @@ mod tests {
 
         assert_eq!(bpe.tokenize("ab").unwrap(), vec![5]);
         assert_eq!(bpe.tokenize("ba").unwrap(), vec![3, 0]);
+        // A skipped ID has no token, as in HF, rather than its placeholder.
+        assert_eq!(bpe.id_to_token(3), Some("b"));
+        assert_eq!(bpe.id_to_token(1), None);
+        assert_eq!(bpe.id_to_token(4), None);
     }
 
     #[test]
