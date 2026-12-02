@@ -264,7 +264,12 @@ impl AddedTokens {
             start_bytes = groups.keys().copied().collect();
         }
         let prefilter = start_bytes.len() <= 3 && !(finders.is_empty() && start_bytes.is_empty());
-        let teddy = if quad.is_empty() {
+        // One shared multibyte prefix (`<|` of every ChatML special) is found by
+        // a substring search that stops nowhere else, faster than Teddy's
+        // fingerprints, which are for leads that a first-byte search would stop
+        // at everywhere.
+        let one_prefix = finders.len() == 1 && start_bytes.is_empty();
+        let teddy = if quad.is_empty() || one_prefix {
             None
         } else {
             let mut b = aho_corasick::packed::Config::new()
