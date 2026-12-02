@@ -24,17 +24,43 @@ impl Nfc {
     ///
     /// Returns `Cow::Borrowed` when the input is already NFC, avoiding
     /// allocation. ICU4X finds the longest already-normalized prefix in a
-    /// single pass; only the rest goes through the Unicode 9.0 normalizer. This
-    /// is exact because normalization data only grows between versions: anything
-    /// Unicode 9.0 would change, ICU4X changes too, at or before the same point.
+    /// single pass; only what follows goes through the Unicode 9.0 normalizer,
+    /// up to the next ASCII byte, and the search resumes from there. This is
+    /// exact because normalization data only grows between versions: anything
+    /// Unicode 9.0 would change, ICU4X changes too, at or before the same
+    /// point. And an ASCII char starts a new segment in both: a starter with no
+    /// decomposition that composes with nothing before it, so the text on
+    /// either side of it normalizes independently. One char that NFC changes
+    /// (a CJK compatibility ideograph in a page of Chinese) no longer sends the
+    /// whole rest of the input through the slow normalizer.
     pub fn normalize<'a>(&self, input: &'a str) -> Cow<'a, str> {
-        let (head, tail) = NFC_NORMALIZER.split_normalized(input);
+        let (head, mut tail) = NFC_NORMALIZER.split_normalized(input);
         if tail.is_empty() {
             return Cow::Borrowed(head);
         }
         let mut out = String::with_capacity(input.len());
         out.push_str(head);
-        out.extend(tail.nfc().map(|(c, _)| c));
+        loop {
+            // `tail` starts where ICU4X stopped: at the char to change, or at
+            // the starter before it (the `e` of `e` + U+0301, which may be
+            // ASCII). The island takes that first char whatever it is, then
+            // runs to the next ASCII byte.
+            let first = tail.chars().next().map_or(0, char::len_utf8);
+            let end = tail.as_bytes()[first..]
+                .iter()
+                .position(u8::is_ascii)
+                .map_or(tail.len(), |k| first + k);
+            out.extend(tail[..end].nfc().map(|(c, _)| c));
+            if end == tail.len() {
+                break;
+            }
+            let (head, rest) = NFC_NORMALIZER.split_normalized(&tail[end..]);
+            out.push_str(head);
+            if rest.is_empty() {
+                break;
+            }
+            tail = rest;
+        }
         Cow::Owned(out)
     }
 
@@ -108,6 +134,52 @@ mod tests {
             Nfc.normalize("x\u{6e0}\u{7fd}e\u{301}"),
             "x\u{6e0}\u{7fd}\u{e9}"
         );
+    }
+
+    /// Many separate spots to change in one text, between ASCII and non-ASCII
+    /// text alike: the islands normalized one at a time must give what
+    /// normalizing the whole text does.
+    #[test]
+    fn islands_match_whole_text_normalization() {
+        let unicode9 = |s: &str| s.nfc().map(|(c, _)| c).collect::<String>();
+        let pieces = [
+            "a",
+            "e",
+            " ",
+            "\n",
+            "x",
+            ".",
+            "é",
+            "中",
+            "文",
+            "한",
+            "\u{301}",
+            "\u{323}",
+            "\u{302}",
+            "\u{7fd}",
+            "\u{6e0}",
+            "\u{f900}",
+            "\u{fa11}",
+            "\u{2f800}",
+            "\u{1100}\u{1161}",
+            "\u{11a8}",
+            "\u{212b}",
+            "\u{2126}",
+            "\u{1e9b}\u{323}",
+            "\u{ff21}",
+            "e\u{301}\u{301}",
+        ];
+        let mut x = 0x2545_f491u32;
+        for _ in 0..20_000 {
+            let mut s = String::new();
+            for _ in 0..(x % 24) {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                s.push_str(pieces[(x % pieces.len() as u32) as usize]);
+            }
+            assert_eq!(Nfc.normalize(&s), unicode9(&s), "{s:?}");
+        }
     }
 
     #[test]
