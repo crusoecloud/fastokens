@@ -639,6 +639,38 @@ fn chinese_matches_huggingface() {
     assert_no_failures("Chinese vs HF", &failures);
 }
 
+/// A long CJK pretoken is cached from the second time a thread sees it
+/// (`long_uncached`): Chinese text encoded four times — nothing cached, then
+/// cached, then read back — must match HF on every pass, also when only part of
+/// it repeats.
+#[test]
+fn repeated_chinese_matches_huggingface() {
+    let mut failures = Vec::new();
+    for (i, model) in [QWEN3, GPT_OSS, KIMI, INKLING2].into_iter().enumerate() {
+        let pair = shared_pair(model);
+        let mut rng = Rng::new(0x5eed_7100 + i as u64);
+        let runs = cjk_token_runs(&pair.ours, &mut rng, 200).join("。");
+        let inputs = [
+            CHINESE.repeat(3),
+            runs.clone(),
+            format!("{}\n{}", CHINESE.chars().take(40).collect::<String>(), runs),
+        ];
+        for input in &inputs {
+            let want = pair.hf_ids(input, false);
+            for pass in 0..4 {
+                let got = pair.ours.encode(input).unwrap();
+                if got != want {
+                    failures.push(format!(
+                        "pass {pass}: {}",
+                        describe_diff(pair.name, input, &got, &want)
+                    ));
+                }
+            }
+        }
+    }
+    assert_no_failures("repeated Chinese vs HF", &failures);
+}
+
 #[test]
 fn gemma4_matches_huggingface() {
     let pair = gemma();

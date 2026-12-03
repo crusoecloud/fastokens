@@ -472,12 +472,15 @@ const PT_INLINE: usize = 3;
 /// [`PretokenCache::get_or_vacancy_promote`]); the spill keeps this much room.
 const SPILL_COPY: usize = 16;
 
-/// Whether a long pretoken (> 15 bytes) starting with byte `b0` bypasses the
-/// long-pretoken cache: one led by a CJK ideograph or kana (U+3000–U+9FFF) is a
-/// run of them — unique as a whole in running text, which has no spaces there
-/// (~16% hits measured), so a hash, a probe and an insert per span cost more
-/// than the rare hit saves; its segmented merge ([`Bpe::merge_with_atoms`]) is
-/// cheap. (Cyrillic or Latin words repeat: those stay cached.)
+/// Whether a long pretoken (> 15 bytes) starting with byte `b0` is cached only
+/// from the second time this thread sees it: one led by a CJK ideograph or
+/// kana (U+3000–U+9FFF) is a run of them — unique as a whole in running text,
+/// which has no spaces there (~16% hits measured), so a probe and an insert per
+/// span cost more than the rare hit saves; its segmented merge
+/// ([`Bpe::merge_with_atoms`]) is cheap. But text that comes again (a chat
+/// history, a re-sent document) repeats its runs too: [`SeenTexts`] tells them
+/// apart for a hash each. (Cyrillic or Latin words repeat: those are always
+/// cached.)
 #[inline(always)]
 fn long_uncached(b0: u8) -> bool {
     (0xE3..=0xE9).contains(&b0)
@@ -806,6 +809,9 @@ struct PretokenCache {
     seeded: bool,
     /// Slots the table grows to at most, before it clears instead.
     max_cap: usize,
+    /// The long CJK spans this cache has seen, cached from their second
+    /// sighting (see [`long_uncached`]).
+    seen: SeenTexts,
 }
 
 impl PretokenCache {
@@ -835,6 +841,7 @@ impl PretokenCache {
             span_chunk: None,
             seeded: false,
             max_cap: 1 << max_bits,
+            seen: SeenTexts::new(),
         }
     }
 
@@ -1847,7 +1854,9 @@ impl SpanChunk {
             );
             (key, hash)
         } else if long_uncached(sb[start]) {
-            (LONG_KEY, 0)
+            // The hash with its low bit (always set) cleared marks a span cached
+            // only once seen before (see `process_long_span`).
+            (LONG_KEY, LongCache::hash(&sb[start..end]) & !1)
         } else {
             let hash = LongCache::hash(&sb[start..end]);
             cache.long.prefetch(hash);
@@ -3445,6 +3454,7 @@ impl Bpe {
             span_chunk: None,
             seeded: false,
             max_cap: 1 << PRETOKEN_CACHE_MAX_BITS,
+            seen: SeenTexts::new(),
         };
         let mut ids = Vec::new();
         for (raw, n) in &raws {
@@ -5045,8 +5055,17 @@ impl Bpe {
         h: u64,
         out: &mut Vec<u32>,
     ) -> Result<()> {
-        // `h == 0`: a span not worth caching (see [`long_uncached`]).
-        if h != 0 && cache.long.get(text.as_bytes(), h, out) {
+        // An even `h`: the hash of a span cached only from its second sighting
+        // (see [`long_uncached`]); `h == 0` (a hash of 1 so marked): not cached.
+        let (h, cached) = if h & 1 != 0 {
+            (h, true)
+        } else if h != 0 {
+            let h = h | 1;
+            (h, cache.seen.saw(h))
+        } else {
+            (0, false)
+        };
+        if cached && cache.long.get(text.as_bytes(), h, out) {
             #[cfg(feature = "diag")]
             DIAG.with(|d| {
                 let mut a = d.get();
@@ -5081,7 +5100,7 @@ impl Bpe {
         } else {
             self.merge_all_raw_into(text, out)?;
         }
-        if h != 0 {
+        if cached {
             cache.long.insert(text.as_bytes(), h, &out[start..]);
         }
         Ok(())
