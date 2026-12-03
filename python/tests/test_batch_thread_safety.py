@@ -139,8 +139,11 @@ def test_large_flat_batch_and_mutation_concurrent(mutator):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_large_flat_batch_matches_encode_and_raises_conversion_errors():
-    result = _child("large_flat_batch", env=_LARGE_ENV)
+# Two threads: converted in slabs, encoded on another thread meanwhile. One:
+# no pool, so the batch is converted, then encoded on the calling thread.
+@pytest.mark.parametrize("threads", ["2", "1"])
+def test_large_flat_batch_matches_encode_and_raises_conversion_errors(threads):
+    result = _child("large_flat_batch", env={"FASTOKENS_BPE_THREADS": threads})
     assert result.returncode == 0, result.stdout + result.stderr
 
 

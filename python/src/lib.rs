@@ -1732,12 +1732,16 @@ impl PyTokenizer {
                 .map_err(|e| PyValueError::new_err(e.to_string()))
         };
         // 8 full-size runs per pool thread at first, so the encoding starts soon,
-        // doubling up to 32, so that few slabs end in a join.
-        let run = fastokens::fanout::threads() * fastokens::FLAT_CHUNK_BYTES;
-        let mut slab_bytes = 4 * run;
+        // doubling up to 32, so that few slabs end in a join. With no pool there
+        // is nothing to overlap, and the encoder thread would start every batch
+        // with cold caches: one slab, encoded on this thread.
+        let threads = fastokens::fanout::threads();
+        let run = threads * fastokens::FLAT_CHUNK_BYTES;
+        let max_slab = if threads < 2 { usize::MAX } else { 32 * run };
+        let mut slab_bytes = if threads < 2 { usize::MAX / 2 } else { 4 * run };
         let mut texts = inputs.iter().map(utf8);
         let mut next_slab = || -> PyResult<Vec<Cow<'_, str>>> {
-            slab_bytes = (2 * slab_bytes).min(32 * run);
+            slab_bytes = (2 * slab_bytes).min(max_slab);
             let (mut slab, mut bytes) = (Vec::new(), 0);
             while bytes < slab_bytes {
                 let Some(text) = texts.next() else { break };
