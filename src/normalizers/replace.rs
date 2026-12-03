@@ -135,6 +135,12 @@ fn replace_literal_in<'a>(
     finder: &memchr::memmem::Finder<'_>,
     replacement: &str,
 ) -> Cow<'a, str> {
+    if let &[byte] = needle.as_bytes()
+        && (1..=4).contains(&replacement.len())
+    {
+        return replace_byte(input, byte, replacement);
+    }
+
     // One searcher for all of it: `str::find` builds a new one per call, which
     // dominated on inputs with a match every few bytes (Gemma's " " → "▁").
     // A match of a UTF-8 needle in UTF-8 text starts and ends on char boundaries.
@@ -155,6 +161,64 @@ fn replace_literal_in<'a>(
     Cow::Owned(output)
 }
 
+/// [`replace_literal_in`] for a one-byte (ASCII) needle and a replacement of
+/// one to four bytes (Gemma's and Llama's " " → "▁"), in one branch-free pass:
+/// a match every few bytes made a search and two copies per match the cost.
+fn replace_byte<'a>(input: &'a str, needle: u8, replacement: &str) -> Cow<'a, str> {
+    let src = input.as_bytes();
+    let count = src.iter().filter(|&&b| b == needle).count();
+    if count == 0 {
+        return Cow::Borrowed(input);
+    }
+    let r = replacement.as_bytes();
+    let mut word = [0u8; 4];
+    word[..r.len()].copy_from_slice(r);
+    let len = src.len() + count * (r.len() - 1);
+    // Each byte is written as a whole four-byte word, the next one overwriting
+    // what it did not keep: room for the last word's three spare bytes.
+    let mut out: Vec<u8> = Vec::with_capacity(len + 3);
+    let dst = out.as_mut_ptr();
+    let mut at = 0;
+    let put = |at: &mut usize, b: u8| {
+        let hit = b == needle;
+        let mut w = word;
+        w[0] = if hit { word[0] } else { b };
+        // SAFETY: `at` is at most `len - 1` before a byte's write (it ends at
+        // `len`), so every word lies within the `len + 3` bytes reserved.
+        unsafe { dst.add(*at).cast::<[u8; 4]>().write_unaligned(w) };
+        *at += if hit { r.len() } else { 1 };
+    };
+    // Eight bytes at a time where none matches (most of a text that has few,
+    // like Chinese), byte by byte where some do.
+    let ones = u64::from_ne_bytes([1; 8]);
+    let splat = ones * needle as u64;
+    let (chunks, rest) = src.as_chunks::<8>();
+    for chunk in chunks {
+        let v = u64::from_ne_bytes(*chunk);
+        let x = v ^ splat;
+        if (x.wrapping_sub(ones) & !x & (ones << 7)) == 0 {
+            // SAFETY: no match among these eight bytes: they take the next
+            // eight output bytes, all within the `len` being written.
+            unsafe { dst.add(at).cast::<u64>().write_unaligned(v) };
+            at += 8;
+        } else {
+            for &b in chunk {
+                put(&mut at, b);
+            }
+        }
+    }
+    for &b in rest {
+        put(&mut at, b);
+    }
+    debug_assert_eq!(at, len);
+    // SAFETY: the first `len` bytes are written: `input` with each `needle`
+    // byte, which is ASCII and so a whole char, replaced by `replacement`.
+    unsafe {
+        out.set_len(len);
+        Cow::Owned(String::from_utf8_unchecked(out))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
@@ -162,6 +226,55 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// The one-byte path against `str::replace`: dense, sparse and no matches,
+    /// every replacement length, matches at and across the 8-byte chunk edges,
+    /// and multi-byte text around them.
+    #[test]
+    fn one_byte_needle_matches_str_replace() {
+        let mut texts: Vec<String> = [
+            "",
+            " ",
+            "a",
+            "a b",
+            "   ",
+            "        ",
+            "abcdefgh",
+            "abcdefg h",
+            " abcdefgh ",
+            "日本語 テキスト と 中文",
+            "\u{2581} already  escaped\u{2581}",
+            "    indented\n        code\n",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let mut x = 0x9E37_79B9u32;
+        for len in 0..40 {
+            for density in [2, 5, 13] {
+                let mut s = String::new();
+                for _ in 0..len {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    s.push(match x % density {
+                        0 => ' ',
+                        1 => 'é',
+                        _ => (b'a' + (x % 26) as u8) as char,
+                    });
+                }
+                texts.push(s);
+            }
+        }
+        for repl in ["\u{2581}", "x", "ab", "€", "𝄞"] {
+            let r = Replace::from_config(json!({"String": " "}), repl.to_string()).unwrap();
+            for text in &texts {
+                let got = r.normalize(text);
+                assert_eq!(got, text.replace(' ', repl), "{text:?} -> {repl:?}");
+                assert_eq!(matches!(got, Cow::Borrowed(_)), !text.contains(' '));
+            }
+        }
+    }
 
     #[test]
     fn literal_replace() {

@@ -231,7 +231,9 @@ impl PreTokenizedString {
     where
         F: Fn(&str, &mut Vec<u32>) -> Result<(), E>,
     {
-        let mut ids = Vec::with_capacity(self.splits.len() * 2);
+        // Sized by the text, not the splits: an input that is one split (Gemma
+        // 4's, with no newline token) otherwise regrows its ids several times.
+        let mut ids = Vec::with_capacity(self.splits.len() * 2 + self.buffer.len() / 3);
         for split in &self.splits {
             if let Some(id) = split.token_id {
                 ids.push(id);

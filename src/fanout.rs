@@ -190,12 +190,20 @@ fn pool() -> Option<&'static Pool> {
 thread_local! {
     /// Whether this thread is running a task of a multi-threaded job.
     static IN_TASK: Cell<bool> = const { Cell::new(false) };
+    /// Set on the pool's own worker threads.
+    static IS_WORKER: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether the calling thread is running a task of a job spread over the pool —
 /// where work shared between its threads (a cross-thread cache) pays off.
 pub(crate) fn in_parallel_task() -> bool {
     IN_TASK.with(Cell::get)
+}
+
+/// Whether this thread is one of the pool's workers (not a caller that joins
+/// its own jobs).
+pub(crate) fn is_pool_worker() -> bool {
+    IS_WORKER.with(Cell::get)
 }
 
 /// Claim and run tasks of `job` until none are left.
@@ -217,6 +225,7 @@ fn run_tasks(job: &Job) {
 }
 
 fn worker(pool: &'static Pool) {
+    IS_WORKER.with(|w| w.set(true));
     let me = std::thread::current();
     let spin = spin_duration();
     loop {

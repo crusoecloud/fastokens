@@ -666,6 +666,53 @@ fn gemma4_matches_huggingface() {
     assert_no_failures("Gemma 4 vs HF", &failures);
 }
 
+/// Gemma 4 has no newline tokens, so its splits are whole inputs: a long one
+/// is cached a line at a time, on the calling thread up to the pool's input
+/// size and in a cache the pool's threads share past it, from the second time
+/// a line is seen. Every pass must match HF: the first (nothing cached), the
+/// second (cached) and the later ones (read back), with and without line
+/// breaks (a line past `LINE_CHUNK_BYTES` is cut where the text is), and for
+/// inputs that share their first lines and then differ.
+#[test]
+fn gemma4_repeated_long_inputs_match_huggingface() {
+    let pair = gemma();
+    let prefix = |s: &str, len: usize| {
+        let mut end = len.min(s.len());
+        while !s.is_char_boundary(end) {
+            end += 1;
+        }
+        s[..end].to_string()
+    };
+    let mut inputs = Vec::new();
+    for newlines in [true, false] {
+        let base = large_input(0x5eed_6101 + newlines as u64, newlines);
+        for len in [6 << 10, 40 << 10, 100 << 10, 200 << 10] {
+            inputs.push(prefix(&base, len));
+        }
+    }
+    for len in [40 << 10, 100 << 10] {
+        let shared = prefix(&inputs[3], len / 2);
+        inputs.push(format!(
+            "{shared}\nA different ending, then {}",
+            prefix(&inputs[0], len / 2)
+        ));
+    }
+    let mut failures = Vec::new();
+    for input in &inputs {
+        let want = pair.hf_ids(input, false);
+        for pass in 0..4 {
+            let got = pair.ours.encode(input).unwrap();
+            if got != want {
+                failures.push(format!(
+                    "pass {pass}: {}",
+                    describe_diff(GEMMA4, input, &got, &want)
+                ));
+            }
+        }
+    }
+    assert_no_failures("gemma4 repeated long inputs", &failures);
+}
+
 /// Vocab-aware bigram splitting claims to be output-preserving; turning it
 /// off must not change a single id.
 #[test]

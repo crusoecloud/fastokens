@@ -55,9 +55,34 @@ impl Model {
     /// Append `input`'s ids from this thread's word cache, if there; see
     /// [`bpe::Bpe::cached_into`].
     #[inline(always)]
-    pub(crate) fn cached_into(&self, input: &str, out: &mut Vec<u32>) -> bool {
+    pub(crate) fn cached_into(
+        &self,
+        input: &str,
+        out: &mut Vec<u32>,
+    ) -> std::result::Result<(), bool> {
         match self {
             Self::Bpe(bpe) => bpe.cached_into(input, out),
+        }
+    }
+
+    /// Append `input`'s ids from the cache the pool's threads share; see
+    /// [`bpe::Bpe::shared_cached_into`].
+    #[inline(always)]
+    pub(crate) fn shared_cached_into(
+        &self,
+        input: &str,
+        out: &mut Vec<u32>,
+    ) -> std::result::Result<(), bool> {
+        match self {
+            Self::Bpe(bpe) => bpe.shared_cached_into(input, out),
+        }
+    }
+
+    /// Cache `ids` as `input`'s for [`Self::shared_cached_into`].
+    #[inline(always)]
+    pub(crate) fn insert_shared(&self, input: &str, ids: &[u32]) {
+        match self {
+            Self::Bpe(bpe) => bpe.insert_shared(input, ids),
         }
     }
 
