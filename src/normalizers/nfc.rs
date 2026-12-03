@@ -7,6 +7,15 @@ use unicode_normalization_alignments::UnicodeNormalization;
 static NFC_NORMALIZER: LazyLock<ComposingNormalizerBorrowed<'static>> =
     LazyLock::new(ComposingNormalizer::new_nfc);
 
+/// A clean stretch between two islands shorter than this many bytes is short.
+const SHORT_GAP: usize = 8;
+/// After this many short stretches in a row the text is dense: checking each
+/// one costs more than the Unicode 9.0 normalizer does over it.
+const DENSE_AFTER: usize = 6;
+/// Islands in dense text first run this many bytes unchecked, doubling up to
+/// 1 KiB (16x) while the text stays dense.
+const DENSE_MIN: usize = 64;
+
 /// NFC (Canonical Decomposition, followed by Canonical Composition) normalizer.
 ///
 /// Applies Unicode NFC normalization to the input text. If the input is already
@@ -32,7 +41,10 @@ impl Nfc {
     /// decomposition that composes with nothing before it, so the text on
     /// either side of it normalizes independently. One char that NFC changes
     /// (a CJK compatibility ideograph in a page of Chinese) no longer sends the
-    /// whole rest of the input through the slow normalizer.
+    /// whole rest of the input through the slow normalizer. Where nearly every
+    /// word needs changing (fully decomposed Korean or accented text), islands
+    /// run on unchecked for a while instead, since any stretch that ends at an
+    /// ASCII byte normalizes on its own just as well.
     pub fn normalize<'a>(&self, input: &'a str) -> Cow<'a, str> {
         let (head, mut tail) = NFC_NORMALIZER.split_normalized(input);
         if tail.is_empty() {
@@ -40,16 +52,23 @@ impl Nfc {
         }
         let mut out = String::with_capacity(input.len());
         out.push_str(head);
+        // How many clean stretches in a row, up to the last one, were short.
+        let mut short: usize = 0;
         loop {
             // `tail` starts where ICU4X stopped: at the char to change, or at
             // the starter before it (the `e` of `e` + U+0301, which may be
             // ASCII). The island takes that first char whatever it is, then
-            // runs to the next ASCII byte.
-            let first = tail.chars().next().map_or(0, char::len_utf8);
-            let end = tail.as_bytes()[first..]
+            // runs to the next ASCII byte. In dense text it runs at least
+            // `min` bytes first.
+            let min = match short.checked_sub(DENSE_AFTER) {
+                Some(k) => (DENSE_MIN << k.min(4)).min(tail.len()),
+                None => 0,
+            };
+            let from = tail.chars().next().map_or(0, char::len_utf8).max(min);
+            let end = tail.as_bytes()[from..]
                 .iter()
                 .position(u8::is_ascii)
-                .map_or(tail.len(), |k| first + k);
+                .map_or(tail.len(), |k| from + k);
             out.extend(tail[..end].nfc().map(|(c, _)| c));
             if end == tail.len() {
                 break;
@@ -59,6 +78,7 @@ impl Nfc {
             if rest.is_empty() {
                 break;
             }
+            short = if head.len() < SHORT_GAP { short + 1 } else { 0 };
             tail = rest;
         }
         Cow::Owned(out)
@@ -177,6 +197,40 @@ mod tests {
                 x ^= x >> 17;
                 x ^= x << 5;
                 s.push_str(pieces[(x % pieces.len() as u32) as usize]);
+            }
+            assert_eq!(Nfc.normalize(&s), unicode9(&s), "{s:?}");
+        }
+    }
+
+    /// Words to change back to back, long runs of them, so islands run on
+    /// unchecked, between clean text; ASCII that composes (`<` U+0338) too.
+    #[test]
+    fn dense_text_matches_whole_text_normalization() {
+        let unicode9 = |s: &str| s.nfc().map(|(c, _)| c).collect::<String>();
+        let words = [
+            "e\u{301}",
+            "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}",
+            "<\u{338}",
+            "\u{304b}\u{3099}",
+            "a\u{323}\u{302}",
+            "\u{f900}",
+            "\u{b47}\u{b3e}",
+        ];
+        let mut x = 0x2545_f491u32;
+        for _ in 0..200 {
+            let mut s = String::new();
+            for _ in 0..(x % 2000) {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                match x % 24 {
+                    0 => s.push_str("clean text, already in NFC "),
+                    1 => s.push('\n'),
+                    k => {
+                        s.push_str(words[k as usize % words.len()]);
+                        s.push_str(if k % 3 == 0 { "" } else { " " });
+                    }
+                }
             }
             assert_eq!(Nfc.normalize(&s), unicode9(&s), "{s:?}");
         }
