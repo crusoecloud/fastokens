@@ -2718,6 +2718,46 @@ impl DecodeStream {
     }
 }
 
+// ByteLevel maps each token to bytes independently, then decodes the
+// concatenation as UTF-8. A nonempty suffix with no replacement character
+// proves both ends of the retained bytes are complete UTF-8 boundaries.
+// Keep the full prefill path if that proof fails or the suffix cannot emit yet.
+fn try_decode_byte_level_seed(
+    tokenizer: &Tokenizer,
+    ids: &[u32],
+    new_ids: &[u32],
+    skip_special_tokens: bool,
+) -> Option<(String, String)> {
+    const MIN_SEED_LEN: usize = 128;
+    const SUFFIX_LEN: usize = 32;
+    const REPLACEMENT: char = '\u{FFFD}';
+
+    if ids.len() < MIN_SEED_LEN
+        || new_ids.is_empty()
+        || !matches!(tokenizer.decoder(), Some(Decoder::ByteLevel(_)))
+    {
+        return None;
+    }
+
+    let suffix_ids = &ids[ids.len() - SUFFIX_LEN..];
+    let suffix = tokenizer.decode(suffix_ids, skip_special_tokens).ok()?;
+    if suffix.is_empty() || suffix.contains(REPLACEMENT) {
+        return None;
+    }
+
+    let mut window = Vec::with_capacity(SUFFIX_LEN + new_ids.len());
+    window.extend_from_slice(suffix_ids);
+    window.extend_from_slice(new_ids);
+    let decoded = tokenizer.decode(&window, skip_special_tokens).ok()?;
+    let chunk = decoded.strip_prefix(&suffix)?;
+    if chunk.is_empty() || chunk.ends_with(REPLACEMENT) {
+        return None;
+    }
+
+    let next_prefix = tokenizer.decode(new_ids, skip_special_tokens).ok()?;
+    Some((chunk.to_owned(), next_prefix))
+}
+
 /// Advance an incremental decode stream by one or more token IDs.
 ///
 /// Maintains a sliding window in `ids` and a `prefix` string to subtract,
@@ -2749,6 +2789,14 @@ pub fn decode_stream_step(
     // If the prefix is empty but we already have buffered IDs (e.g. seeded
     // with prompt tokens), prime the prefix before adding the new token.
     if prefix.is_empty() && !ids.is_empty() {
+        if let Some((chunk, next_prefix)) =
+            try_decode_byte_level_seed(tokenizer, ids, &token_ids, skip_special_tokens)
+        {
+            *prefix_index = token_ids.len();
+            *ids = token_ids;
+            *prefix = next_prefix;
+            return Ok(Some(chunk));
+        }
         let s = tokenizer
             .decode(ids, skip_special_tokens)
             .map_err(|e| e.to_string())?;
@@ -2842,6 +2890,97 @@ mod local_tests {
             err.to_string().contains("match limit"),
             "expected match limit error, got {err}"
         );
+    }
+
+    /// A one-step sequence is equivalent to a standalone ByteLevel decoder,
+    /// while exercising the generic stream initialization below.
+    fn byte_level_stream_fixture(as_sequence: bool) -> Tokenizer {
+        let vocab: std::collections::HashMap<String, u32> =
+            crate::pre_tokenizers::byte_level::BYTE_TO_CHAR
+                .iter()
+                .enumerate()
+                .map(|(byte, ch)| (ch.to_string(), byte as u32))
+                .collect();
+        let byte_level = json!({"type": "ByteLevel"});
+        let decoder = if as_sequence {
+            json!({"type": "Sequence", "decoders": [byte_level]})
+        } else {
+            byte_level
+        };
+        Tokenizer::from_json(json!({
+            "model": {"type": "BPE", "vocab": vocab, "merges": []},
+            "decoder": decoder,
+            "added_tokens": [{"id": 256, "content": "<special>", "special": true}]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn byte_level_seed_fast_path_matches_each_chunk_and_state() {
+        let fast = byte_level_stream_fixture(false);
+        let reference = byte_level_stream_fixture(true);
+        let batch = vec![u32::from(b'!'), 0xe4, 0xb8, 0xad];
+        let mut prompt = vec![u32::from(b'a'); 4096];
+        prompt.extend([0xe2, 0x82, 0xac, 256, u32::MAX]);
+
+        for skip in [false, true] {
+            assert!(try_decode_byte_level_seed(&fast, &prompt, &batch, skip).is_some());
+            assert!(try_decode_byte_level_seed(&reference, &prompt, &batch, skip).is_none());
+
+            let mut actual = DecodeStream::new(prompt.clone(), skip);
+            let mut expected = DecodeStream::new(prompt.clone(), skip);
+            for ids in [
+                batch.clone(),
+                vec![0xe4],
+                vec![0xb8, 0xad, 256],
+                vec![u32::MAX],
+            ] {
+                assert_eq!(
+                    actual.step(&fast, ids.clone()),
+                    expected.step(&reference, ids)
+                );
+                assert_eq!(actual.ids, expected.ids);
+                assert_eq!(actual.prefix, expected.prefix);
+                assert_eq!(actual.prefix_index, expected.prefix_index);
+            }
+        }
+    }
+
+    #[test]
+    fn byte_level_seed_keeps_generic_path_for_ambiguous_boundaries() {
+        let fast = byte_level_stream_fixture(false);
+        let reference = byte_level_stream_fixture(true);
+        let text = vec![u32::from(b'a'); 256];
+
+        // The 32-ID suffix starts at the second byte of 中.
+        let mut split = text.clone();
+        split.extend([0xe4, 0xb8, 0xad]);
+        split.extend([u32::from(b'a'); 30]);
+
+        // Skipping special IDs leaves an unresolved byte before the suffix.
+        let mut skipped = text.clone();
+        skipped.push(0xe4);
+        skipped.extend([256; 40]);
+
+        for (prompt, skip, first) in [
+            (split, false, vec![u32::from(b'!')]),
+            (skipped, true, vec![0xb8, 0xad]),
+            (text.clone(), false, vec![0xe4]),
+            (text, true, vec![256]),
+        ] {
+            assert!(try_decode_byte_level_seed(&fast, &prompt, &first, skip).is_none());
+            let mut actual = DecodeStream::new(prompt.clone(), skip);
+            let mut expected = DecodeStream::new(prompt, skip);
+            for ids in [first, vec![u32::from(b'!')]] {
+                assert_eq!(
+                    actual.step(&fast, ids.clone()),
+                    expected.step(&reference, ids)
+                );
+                assert_eq!(actual.ids, expected.ids);
+                assert_eq!(actual.prefix, expected.prefix);
+                assert_eq!(actual.prefix_index, expected.prefix_index);
+            }
+        }
     }
 
     fn flat_fixture() -> Tokenizer {
