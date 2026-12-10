@@ -517,6 +517,301 @@ mod tests {
         assert_eq!(tok.decode(&ids, true).unwrap(), "abc");
     }
 
+    /// Ranks whose tokens do not split into two lower-ranked pieces. `abc` (5) is
+    /// reached only through the higher-ranked `bc` (6); `efg` (10) cannot be
+    /// merged at all, so tiktoken emits it only for a pretoken equal to it.
+    /// Expected ids here and below are Python tiktoken 0.14.0's
+    /// (`tiktoken.Encoding(name, pat_str, ranks, specials).encode(text,
+    /// allowed_special="all")` with the same ranks and pattern).
+    #[test]
+    fn tokens_without_lower_ranked_split_match_tiktoken() {
+        use crate::Tokenizer;
+
+        let ranks: Vec<(Vec<u8>, u32)> =
+            ["a", "b", "c", "d", " ", "abc", "bc", "e", "f", "g", "efg"]
+                .iter()
+                .zip(0..)
+                .map(|(s, r)| (s.as_bytes().to_vec(), r))
+                .collect();
+        let tok =
+            Tokenizer::from_tiktoken_ranks(&ranks, TiktokenConfig::new(r"\S+| +", vec![])).unwrap();
+        for (text, ids) in [
+            ("abc", vec![5]),
+            ("dabc", vec![3, 5]),
+            ("abcd", vec![5, 3]),
+            ("bc", vec![6]),
+            ("efg", vec![10]),
+            ("efgd", vec![7, 8, 9, 3]),
+            ("defg", vec![3, 7, 8, 9]),
+            ("abc efg", vec![5, 4, 10]),
+            ("efgefg", vec![7, 8, 9, 7, 8, 9]),
+        ] {
+            assert_eq!(tok.encode(text).unwrap(), ids, "{text:?}");
+            assert_eq!(tok.decode(&ids, false).unwrap(), text);
+        }
+    }
+
+    /// tiktoken's encode of one text: each `\S+|\s+` piece (specials split out
+    /// first) is looked up whole, else byte-pair merged — lowest-ranked adjacent
+    /// pair first, leftmost on ties — as `CoreBPE::encode` and `_byte_pair_merge`.
+    fn reference_encode(
+        ranks: &std::collections::HashMap<Vec<u8>, u32>,
+        specials: &[(&str, u32)],
+        text: &str,
+    ) -> Vec<u32> {
+        if let Some((i, &(sp, id))) = specials
+            .iter()
+            .enumerate()
+            .filter_map(|(k, (sp, _))| text.find(sp).map(|i| (i, &specials[k])))
+            .min_by_key(|&(i, _)| i)
+        {
+            let mut out = reference_encode(ranks, specials, &text[..i]);
+            out.push(id);
+            out.extend(reference_encode(ranks, specials, &text[i + sp.len()..]));
+            return out;
+        }
+        let mut out = Vec::new();
+        let mut rest = text;
+        while let Some(first) = rest.chars().next() {
+            let end = rest
+                .char_indices()
+                .find(|&(_, c)| c.is_whitespace() != first.is_whitespace())
+                .map_or(rest.len(), |(i, _)| i);
+            let piece = &rest.as_bytes()[..end];
+            rest = &rest[end..];
+            if let Some(&id) = ranks.get(piece) {
+                out.push(id);
+                continue;
+            }
+            let mut parts: Vec<usize> = (0..=piece.len()).collect();
+            loop {
+                let best = (0..parts.len() - 2)
+                    .filter_map(|i| ranks.get(&piece[parts[i]..parts[i + 2]]).map(|&r| (r, i)))
+                    .min();
+                let Some((_, i)) = best else { break };
+                parts.remove(i + 1);
+            }
+            out.extend(parts.windows(2).map(|w| ranks[&piece[w[0]..w[1]]]));
+        }
+        out
+    }
+
+    fn rank_map(ranks: &[(Vec<u8>, u32)]) -> std::collections::HashMap<Vec<u8>, u32> {
+        ranks.iter().cloned().collect()
+    }
+
+    /// No token is stuck, so `ignore_merges` stays off, but `bcd` (5) and `abc`
+    /// (6) are both formed through the higher-ranked `bc` (7): in "abcd" they
+    /// compete for `bc` and `bcd` must win at its own rank, not `bc`'s.
+    #[test]
+    fn merges_ranked_below_a_piece_compete_like_tiktoken() {
+        use crate::Tokenizer;
+
+        let ranks: Vec<(Vec<u8>, u32)> = ["a", "b", "c", "d", " ", "bcd", "abc", "bc", "aa"]
+            .iter()
+            .zip(0..)
+            .map(|(s, r)| (s.as_bytes().to_vec(), r))
+            .collect();
+        let tok = Tokenizer::from_tiktoken_ranks(&ranks, TiktokenConfig::new(r"\S+|\s+", vec![]))
+            .unwrap();
+        let map = rank_map(&ranks);
+        for (text, ids) in [
+            ("", vec![]),
+            ("abcd", vec![0, 5]),
+            ("abc", vec![6]),
+            ("bcd", vec![5]),
+            ("bc", vec![7]),
+            ("aabcd", vec![8, 5]),
+            ("abcdabcd", vec![0, 5, 0, 5]),
+            ("abcbcd", vec![6, 5]),
+            ("aaa", vec![8, 0]),
+            ("aaaa", vec![8, 8]),
+            ("abcd abc", vec![0, 5, 4, 6]),
+        ] {
+            assert_eq!(tok.encode(text).unwrap(), ids, "{text:?}");
+            assert_eq!(reference_encode(&map, &[], text), ids, "reference {text:?}");
+        }
+    }
+
+    /// Multi-byte (CJK) tokens: 人力资源 is formed through the higher-ranked
+    /// 人力; 加拿大 (9 bytes, the fold table) and 加拿大加拿大 (18 bytes, the
+    /// > 15-byte table) cannot be merged; 人力资源人力资源 (24 bytes) merges.
+    /// Also next to an added token, empty input, and a long input through
+    /// `encode_batch` and the input cache.
+    #[test]
+    fn stuck_and_long_multibyte_tokens_match_tiktoken() {
+        use crate::Tokenizer;
+
+        let mut ranks: Vec<(Vec<u8>, u32)> = (0..256u32).map(|b| (vec![b as u8], b)).collect();
+        let mut add = |bytes: &[u8]| {
+            if !ranks.iter().any(|(t, _)| t == bytes) {
+                let r = ranks.len() as u32;
+                ranks.push((bytes.to_vec(), r));
+            }
+        };
+        for ch in "人力资源的加拿大".chars() {
+            let mut buf = [0u8; 4];
+            let b = ch.encode_utf8(&mut buf).as_bytes();
+            add(&b[..2]);
+            add(b);
+        }
+        for w in [
+            "资源",
+            "人力资源",
+            "人力",
+            "加拿大加拿大",
+            "人力资源人力资源",
+            "加拿大",
+        ] {
+            add(w.as_bytes());
+        }
+        assert_eq!(ranks.len(), 277);
+        let specials = [("<|x|>", 277)];
+        let config = TiktokenConfig::new(r"\S+|\s+", vec![("<|x|>".to_string(), 277)]);
+        let tok = Tokenizer::from_tiktoken_ranks(&ranks, config.clone()).unwrap();
+        let map = rank_map(&ranks);
+        for (text, ids) in [
+            ("", vec![]),
+            ("人力资源", vec![272]),
+            ("人力资源的", vec![272, 265]),
+            ("的人力资源", vec![265, 272]),
+            ("人力资源人力资源", vec![275]),
+            ("人力资源人力资源的", vec![275, 265]),
+            ("加拿大", vec![276]),
+            (" 加拿大", vec![32, 276]),
+            ("加拿大的", vec![266, 268, 270, 265]),
+            ("加拿大加拿大", vec![274]),
+            ("加拿大加拿大的", vec![266, 268, 270, 266, 268, 270, 265]),
+            ("加拿大<|x|>加拿大", vec![276, 277, 276]),
+            ("<|x|>人力资源<|x|>", vec![277, 272, 277]),
+            (
+                "人力资源的加拿大 加拿大",
+                vec![272, 265, 266, 268, 270, 32, 276],
+            ),
+        ] {
+            assert_eq!(tok.encode(text).unwrap(), ids, "{text:?}");
+            assert_eq!(
+                reference_encode(&map, &specials, text),
+                ids,
+                "reference {text:?}"
+            );
+            assert_eq!(tok.decode(&ids, false).unwrap(), text);
+        }
+
+        // The o200k pattern takes the scanner path; " 加拿大" is one pretoken there.
+        let o200k = Tokenizer::from_tiktoken_ranks(
+            &ranks,
+            TiktokenConfig::new(O200K_BASE_PATTERN, vec![("<|x|>".to_string(), 277)]),
+        )
+        .unwrap();
+        assert!(o200k.scan_kind.is_some());
+        for (text, ids) in [
+            ("人力资源的", vec![272, 265]),
+            ("人力资源人力资源的", vec![275, 265]),
+            ("加拿大", vec![276]),
+            (" 加拿大", vec![32, 266, 268, 270]),
+            ("加拿大加拿大", vec![274]),
+            ("加拿大<|x|>加拿大", vec![276, 277, 276]),
+            (
+                "人力资源的加拿大 加拿大",
+                vec![272, 265, 266, 268, 270, 32, 266, 268, 270],
+            ),
+        ] {
+            assert_eq!(o200k.encode(text).unwrap(), ids, "o200k {text:?}");
+        }
+
+        let long = "人力资源的 加拿大 加拿大加拿大 人力资源人力资源\n".repeat(400);
+        let expected = reference_encode(&map, &specials, &long);
+        assert_eq!(tok.encode(&long).unwrap(), expected);
+        assert_eq!(
+            tok.encode_batch(&[&long, &long], true).unwrap(),
+            vec![expected.clone(), expected.clone()]
+        );
+        let mut cached = Tokenizer::from_tiktoken_ranks(&ranks, config).unwrap();
+        cached.enable_input_cache(4);
+        for tail in ["", "加拿大", "人力资源"] {
+            let text = format!("{long}{tail}");
+            let expected = reference_encode(&map, &specials, &text);
+            for _ in 0..2 {
+                assert_eq!(cached.encode(&text).unwrap(), expected);
+            }
+        }
+        // Scanner path: the input cache and batches agree with plain encode.
+        let expected = o200k.encode(&long).unwrap();
+        assert_eq!(
+            o200k.encode_batch(&[&long, &long], true).unwrap(),
+            vec![expected.clone(), expected.clone()]
+        );
+        let mut cached = Tokenizer::from_tiktoken_ranks(
+            &ranks,
+            TiktokenConfig::new(O200K_BASE_PATTERN, vec![("<|x|>".to_string(), 277)]),
+        )
+        .unwrap();
+        cached.enable_input_cache(4);
+        for tail in ["", " 加拿大", "人力资源"] {
+            let text = format!("{long}{tail}");
+            let expected = o200k.encode(&text).unwrap();
+            for _ in 0..2 {
+                assert_eq!(cached.encode(&text).unwrap(), expected);
+            }
+        }
+    }
+
+    /// Random rank tables (tokens over "abcd", ranks shuffled, so pieces often
+    /// outrank the tokens they form and some tokens cannot be merged) against
+    /// [`reference_encode`], on short inputs and on one long run.
+    #[test]
+    fn random_ranks_match_reference_byte_pair_merge() {
+        use crate::Tokenizer;
+
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..300 {
+            let mut tokens: Vec<Vec<u8>> =
+                [b"a", b"b", b"c", b"d", b" "].map(|t| t.to_vec()).into();
+            for _ in 0..10 + next(25) {
+                let t: Vec<u8> = (0..2 + next(5))
+                    .map(|_| b"abcd"[next(4) as usize])
+                    .collect();
+                if !tokens.contains(&t) {
+                    tokens.push(t);
+                }
+            }
+            for i in (1..tokens.len()).rev() {
+                tokens.swap(i, next(i as u64 + 1) as usize);
+            }
+            let ranks: Vec<(Vec<u8>, u32)> = tokens.into_iter().zip(0..).collect();
+            let map = rank_map(&ranks);
+            let tok =
+                Tokenizer::from_tiktoken_ranks(&ranks, TiktokenConfig::new(r"\S+|\s+", vec![]))
+                    .unwrap();
+            let mut inputs: Vec<String> = (0..30)
+                .map(|_| {
+                    (0..next(40))
+                        .map(|_| b"abcdabcdabcd "[next(13) as usize] as char)
+                        .collect()
+                })
+                .collect();
+            inputs.push(
+                (0..400)
+                    .map(|_| b"abcd"[next(4) as usize] as char)
+                    .collect(),
+            );
+            for text in &inputs {
+                assert_eq!(
+                    tok.encode(text).unwrap(),
+                    reference_encode(&map, &[], text),
+                    "{text:?} with {ranks:?}"
+                );
+            }
+        }
+    }
+
     /// The opt-in prefix cache returns results bit-identical to the uncached
     /// path — for exact repeats, for inputs sharing a byte prefix with a cached
     /// one (the shared-system-prompt case), and across an LRU of prefixes —

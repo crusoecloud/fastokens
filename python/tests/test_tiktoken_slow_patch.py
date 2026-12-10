@@ -166,6 +166,71 @@ def test_chat_segments_match_reference(tmp_path, custom_method):
         assert tok._encode_chat_segments(segments) == expected
 
 
+def _write_ranks(tmp_path, ranks):
+    path = tmp_path / "ranks.model"
+    path.write_text(
+        "\n".join(f"{base64.b64encode(k).decode('ascii')} {v}" for k, v in ranks.items()) + "\n",
+        encoding="utf-8",
+    )
+    return str(path)
+
+
+def _tokenizer_over(tiktoken, path, ranks):
+    class Tok:
+        pat_str = r"\S+|\s+"
+
+        def __init__(self):
+            self.model = tiktoken.Encoding("t", pat_str=self.pat_str, mergeable_ranks=ranks, special_tokens=SPECIALS)
+            self.vocab_file = path
+
+        def _encode_text_piece(self, text, allow_special_tokens=True):
+            ids = []
+            for substr in _reference_pieces(text):
+                if allow_special_tokens:
+                    ids.extend(self.model.encode(substr, allowed_special="all"))
+                else:
+                    ids.extend(self.model.encode(substr, disallowed_special=()))
+            return ids
+
+    return Tok
+
+
+def _ranks_with_unusual_tokens(rng):
+    """All 256 bytes, then random tokens over "abcd" with their ranks shuffled, so a
+    token is often formed through a piece that outranks it, or cannot be merged at all."""
+    extra = []
+    while len(extra) < 40:
+        t = bytes(rng.choice(b"abcd") for _ in range(rng.randint(2, 6)))
+        if t not in extra:
+            extra.append(t)
+    rng.shuffle(extra)
+    ranks = {bytes([b]): b for b in range(256)}
+    for t in extra:
+        ranks[t] = len(ranks)
+    # Interleave: swap single-letter ranks with random extra ranks.
+    for letter in b"abcd":
+        k = rng.choice(extra)
+        ranks[bytes([letter])], ranks[k] = ranks[k], ranks[bytes([letter])]
+    return ranks
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_tokens_formed_through_higher_ranked_pieces_match_tiktoken(tmp_path, seed):
+    # A tiktoken model may hold tokens that do not split into two lower-ranked
+    # tokens; fastokens used to refuse the file (and the patch kept tiktoken).
+    tiktoken = pytest.importorskip("tiktoken")
+    rng = random.Random(seed)
+    ranks = _ranks_with_unusual_tokens(rng)
+    cls = _tokenizer_over(tiktoken, _write_ranks(tmp_path, ranks), ranks)
+    ref, fast = cls(), cls()
+    assert accelerate_tiktoken_tokenizer(fast)
+    texts = ["".join(rng.choice("abcdabcdabcd \n") for _ in range(rng.randint(0, 60))) for _ in range(200)]
+    texts.append("".join(rng.choice("abcd") for _ in range(3_000)))
+    texts.append("abcd<|im_end|>dcba")
+    for text in texts:
+        assert fast._encode_text_piece(text) == ref._encode_text_piece(text), (text, ranks)
+
+
 def test_other_tokenizers_are_left_alone():
     plain = SimpleNamespace(model=object(), vocab_file="x", _encode_text_piece=lambda *a: [])
     assert not accelerate_tiktoken_tokenizer(plain)
