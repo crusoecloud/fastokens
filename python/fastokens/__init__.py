@@ -29,6 +29,23 @@ def _swap_backend(tokenizer, shim_cls):
     return tokenizer
 
 
+def _patch_fast_loader(base, name):
+    original = getattr(base, name).__func__
+
+    @classmethod
+    def load(cls, *args, **kwargs):
+        tokenizer = original(cls, *args, **kwargs)
+        # A subclass may retain this wrapper after unpatch_transformers().
+        if not _patched:
+            return tokenizer
+        return _swap_backend(tokenizer, _ConfiguredTokenizerShim)
+
+    # Preserve the descriptor itself, or its absence for inherited methods.
+    previous = vars(base).get(name)
+    _originals.setdefault("fast_loaders", []).append((base, name, previous, load))
+    setattr(base, name, load)
+
+
 def _patch_slow_tiktoken_tokenizers() -> None:
     """Wrap ``from_pretrained`` on the slow tokenizer base class (v5 or v4)."""
     from fastokens._tiktoken import accelerate_tiktoken_tokenizer
@@ -109,30 +126,20 @@ def patch_transformers(
 
     import tokenizers.decoders as _td
 
-    # ── v5+: wrap from_pretrained on TokenizersBackend ────────────────
-    # In transformers v5, model-specific tokenizer classes (e.g.
-    # LlamaTokenizer) build self._tokenizer directly via
-    # `from tokenizers import Tokenizer` in their own __init__,
-    # bypassing any module-level name we could patch.
-    #
-    # Wrapping from_pretrained is the most reliable approach: it runs
-    # *after* all initialisation (vocab, normalizer, pre-tokenizer,
-    # decoder, post-processor, truncation, padding, added tokens) is
-    # complete, so our shim captures the fully-configured backend via
-    # its to_str() JSON serialization.
+    # ── v5+: wrap fast tokenizer loaders ─────────────────────────────
     _v5_patched = False
     try:
         from transformers.tokenization_utils_tokenizers import TokenizersBackend
 
-        _orig_fp = TokenizersBackend.from_pretrained
-
-        @classmethod
-        def _patched_from_pretrained(cls, *args, **kwargs):
-            tokenizer = _orig_fp.__func__(cls, *args, **kwargs)
-            return _swap_backend(tokenizer, _ConfiguredTokenizerShim)
-
-        _originals["TokenizersBackend.from_pretrained"] = _orig_fp
-        TokenizersBackend.from_pretrained = _patched_from_pretrained
+        # Model-specific classes can build their backend in __init__. Swap
+        # after loading so the shim sees the fully configured tokenizer.
+        # Keep the public hook for subclasses that implement their own loader.
+        _patch_fast_loader(TokenizersBackend, "from_pretrained")
+        # Integrations such as ModelScope can capture the original public
+        # method on a subclass. It still dispatches to cls._from_pretrained.
+        # _swap_backend skips an already wrapped backend when both hooks run.
+        if hasattr(TokenizersBackend, "_from_pretrained"):
+            _patch_fast_loader(TokenizersBackend, "_from_pretrained")
         _v5_patched = True
     except ImportError:
         pass
@@ -189,19 +196,14 @@ def unpatch_transformers() -> None:
 
     import tokenizers.decoders as _td
 
-    # v5 path
-    if "TokenizersBackend.from_pretrained" in _originals:
-        from transformers.tokenization_utils_tokenizers import TokenizersBackend
-
-        # `from_pretrained` is inherited from `PreTrainedTokenizerBase`, not
-        # defined on `TokenizersBackend`. The value captured during patch
-        # via attribute access is a bound `method`, not a classmethod
-        # descriptor — assigning it back installs a stray attribute in
-        # `TokenizersBackend.__dict__` that shadows the inherited
-        # classmethod and breaks `cls` polymorphism for subclasses.
-        # Removing our patch attribute restores plain inheritance.
-        if "from_pretrained" in TokenizersBackend.__dict__:
-            del TokenizersBackend.from_pretrained
+    # Leave any later replacement by another integration in place.
+    for base, name, previous, installed in _originals.get("fast_loaders", ()):
+        if vars(base).get(name) is not installed:
+            continue
+        if previous is None:
+            delattr(base, name)
+        else:
+            setattr(base, name, previous)
 
     for key in ("PythonBackend.from_pretrained", "PreTrainedTokenizer.from_pretrained"):
         if key in _originals:

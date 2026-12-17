@@ -39,6 +39,61 @@ def _unpatch():
     fastokens.unpatch_transformers()
 
 
+@pytest.fixture
+def fast_backend(tmp_path):
+    from tokenizers import Tokenizer, models
+
+    module = pytest.importorskip("transformers.tokenization_utils_tokenizers")
+    backend = module.TokenizersBackend
+    backend(tokenizer_object=Tokenizer(models.BPE({"a": 0}, []))).save_pretrained(tmp_path)
+    return backend
+
+
+@pytest.mark.parametrize("capture_first", [True, False])
+def test_captured_subclass_loader(tmp_path, fast_backend, capture_first):
+    """ModelScope can save the inherited loader before or after patching."""
+    import fastokens
+    from tokenizers import Tokenizer, decoders
+
+    class WrappedTokenizer(fast_backend):
+        pass
+
+    if not capture_first:
+        fastokens.patch_transformers()
+    saved = WrappedTokenizer.from_pretrained.__func__
+
+    @classmethod
+    def load(cls, *args, **kwargs):
+        return saved(cls, *args, **kwargs)
+
+    WrappedTokenizer.from_pretrained = load
+    if capture_first:
+        fastokens.patch_transformers()
+
+    tok = WrappedTokenizer.from_pretrained(tmp_path)
+    assert isinstance(tok, WrappedTokenizer)
+    assert isinstance(tok._tokenizer, _TokenizerShim)
+    assert decoders.DecodeStream().step(tok._tokenizer, 0) == "a"
+
+    fastokens.unpatch_transformers()
+    assert isinstance(WrappedTokenizer.from_pretrained(tmp_path)._tokenizer, Tokenizer)
+
+
+def test_custom_inner_loader(tmp_path, fast_backend):
+    """A subclass can construct its backend without calling the inner base loader."""
+    import fastokens
+    from tokenizers import Tokenizer, models
+
+    class CustomTokenizer(fast_backend):
+        @classmethod
+        def _from_pretrained(cls, *args, **kwargs):
+            return cls(tokenizer_object=Tokenizer(models.BPE({"a": 0}, [])))
+
+    fastokens.patch_transformers()
+    tok = CustomTokenizer.from_pretrained(tmp_path)
+    assert isinstance(tok._tokenizer, _TokenizerShim)
+
+
 def test_patch_swaps_backend():
     """After patching, AutoTokenizer.from_pretrained should use _TokenizerShim."""
     import fastokens
