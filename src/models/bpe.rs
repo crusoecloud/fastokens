@@ -1312,7 +1312,17 @@ thread_local! {
     } else {
         PretokenCache::with_max_bits(GENERAL_CACHE_MAX_BITS)
     });
-    static TL_FUSED_CACHE: RefCell<PretokenCache> = RefCell::new(PretokenCache::new());
+    // The fused (scanner) path missed the pool-worker cap the general path
+    // has: a worker takes whatever part of whatever text comes, so a grown
+    // table mostly misses (see TL_BPE_CACHE above), and the budget
+    // multiplies by the thread count (32 threads at the caller's ~96 MiB
+    // budget is GiBs per process under diverse traffic). Workers keep the
+    // small table; the caller keeps the full-size one.
+    static TL_FUSED_CACHE: RefCell<PretokenCache> = RefCell::new(if crate::fanout::is_pool_worker() {
+        PretokenCache::for_pool_worker()
+    } else {
+        PretokenCache::new()
+    });
     /// Texts [`Bpe::cached_into`] was asked for, for caching only repeats.
     static TL_SEEN_TEXTS: RefCell<SeenTexts> = RefCell::new(SeenTexts::new());
     /// Seeded caches of models this thread used before the one bound in
@@ -6363,6 +6373,41 @@ mod tests {
         for input in ["hello", "hello world", "hell", "héllo wor"] {
             let want = hf.encode(input, false).unwrap().get_ids().to_vec();
             assert_eq!(ours.encode(input).unwrap(), want, "{input:?}");
+        }
+    }
+
+    /// `TL_FUSED_CACHE` must use the pool-worker variant on pool worker
+    /// threads (see the `thread_local!` block). Verify the two constructors
+    /// produce the expected caps so a regression to `PretokenCache::new()` on
+    /// workers is caught here, and that dispatching through the pool observes
+    /// at least one small cache on a multi-core host.
+    #[test]
+    fn fused_cache_capped_on_pool_workers() {
+        let caller = PretokenCache::new();
+        let worker = PretokenCache::for_pool_worker();
+        let full = 1 << PRETOKEN_CACHE_MAX_BITS;
+        let small = 1 << PRETOKEN_CACHE_MIN_BITS;
+        assert_eq!(caller.max_cap, full, "caller must be full-size");
+        assert_eq!(worker.max_cap, small, "worker must be small");
+
+        // Dispatch through the pool; every thread's cache must be one of the
+        // two valid sizes. On a multi-core host at least one pool worker
+        // should report the small cache.
+        let n = 16;
+        let caps = crate::fanout::map(n, |_| {
+            TL_FUSED_CACHE.with(|c| c.borrow().max_cap)
+        });
+        for (i, &cap) in caps.iter().enumerate() {
+            assert!(
+                cap == full || cap == small,
+                "task {i}: fused cache cap {cap} is neither full ({full}) nor small ({small})"
+            );
+        }
+        if crate::fanout::threads() > 1 {
+            assert!(
+                caps.iter().any(|&c| c == small),
+                "multi-core host: at least one pool worker should have the small cache"
+            );
         }
     }
 }
