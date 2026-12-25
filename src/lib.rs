@@ -915,7 +915,17 @@ impl Tokenizer {
             needs_vocab_splitting,
             truncation: json.truncation,
             padding: json.padding,
-        })
+        }
+        .with_shared_tables())
+    }
+
+    /// Build what the fused path's threads share now, if this pipeline takes it,
+    /// not on the first encode while the others wait.
+    fn with_shared_tables(self) -> Self {
+        if self.split_only.is_some() || self.scan_kind.is_some() {
+            self.model.build_shared_tables();
+        }
+        self
     }
 
     /// The scanner family for the fused fast path, if recognized. Two shapes:
@@ -1104,7 +1114,8 @@ impl Tokenizer {
             needs_vocab_splitting,
             truncation: None,
             padding: None,
-        })
+        }
+        .with_shared_tables())
     }
 
     /// Create a tokenizer from the contents of a tiktoken model file

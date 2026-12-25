@@ -36,6 +36,13 @@ impl Model {
         }
     }
 
+    /// See [`bpe::Bpe::build_shared_tables`].
+    pub(crate) fn build_shared_tables(&self) {
+        match self {
+            Self::Bpe(bpe) => bpe.build_shared_tables(),
+        }
+    }
+
     /// Tokenize a pre-tokenized piece of text into token IDs.
     pub fn tokenize(&self, input: &str) -> Result<Vec<u32>> {
         match self {
