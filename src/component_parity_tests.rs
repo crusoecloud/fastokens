@@ -697,6 +697,224 @@ fn digits_full_tokenizer_matches_huggingface() {
     assert_no_failures("Digits pipelines through Tokenizer vs HF", &failures);
 }
 
+// ── Metaspace ───────────────────────────────────────────────────────────────
+
+/// The `pre_tokenizer` of mistralai/Mistral-7B-Instruct-v0.3, Mixtral-8x7B and
+/// Codestral-22B-v0.1.
+fn mistral_pre_tokenizer() -> Value {
+    metaspace('\u{2581}', "first", false)
+}
+
+fn metaspace(replacement: char, prepend_scheme: &str, split: bool) -> Value {
+    json!({"type": "Metaspace", "replacement": replacement, "prepend_scheme": prepend_scheme,
+        "split": split})
+}
+
+/// Fuzz text plus random soups of spaces, replacement characters and a few
+/// others, so that runs of them occur at the start, inside and at the end.
+fn metaspace_inputs() -> Vec<String> {
+    let mut inputs = fuzz_inputs(0x5eed_0d20, 600, 30);
+    let mut rng = Rng::new(0x5eed_0d21);
+    for _ in 0..3000 {
+        inputs.push(
+            (0..rng.below(10))
+                .map(|_| rng.pick(&[' ', ' ', '\u{2581}', '_', 'a', '中', '\n', '\u{a0}']))
+                .collect(),
+        );
+    }
+    inputs
+}
+
+#[test]
+fn metaspace_pre_tokenizer_matches_huggingface() {
+    let inputs = metaspace_inputs();
+    let mut failures = Vec::new();
+    for replacement in ['\u{2581}', '_'] {
+        for scheme in ["first", "never", "always"] {
+            for split in [true, false] {
+                let config = metaspace(replacement, scheme, split);
+                failures.extend(compare_pre_tokenizer(&config, &inputs));
+            }
+        }
+    }
+    // The defaults, and the field older versions wrote.
+    for config in [
+        json!({"type": "Metaspace", "replacement": "\u{2581}"}),
+        json!({"type": "Metaspace", "replacement": "\u{2581}", "add_prefix_space": true}),
+        json!({"type": "Metaspace", "replacement": "\u{2581}", "add_prefix_space": false,
+            "prepend_scheme": "never"}),
+    ] {
+        failures.extend(compare_pre_tokenizer(&config, &inputs));
+    }
+    // After a step that splits the input, and may drop its start.
+    for behavior in ["Isolated", "Removed", "MergedWithNext"] {
+        for scheme in ["first", "always"] {
+            let config = json!({"type": "Sequence", "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": "[\n_]"}, "behavior": behavior, "invert": false},
+                metaspace('\u{2581}', scheme, true),
+            ]});
+            failures.extend(compare_pre_tokenizer(&config, &inputs));
+        }
+    }
+    assert_no_failures("Metaspace vs HF", &failures);
+}
+
+#[test]
+fn metaspace_rejects_the_configs_huggingface_rejects() {
+    for config in [
+        json!({"type": "Metaspace", "replacement": "\u{2581}", "prepend_scheme": "sometimes"}),
+        json!({"type": "Metaspace", "replacement": "\u{2581}", "add_prefix_space": false}),
+    ] {
+        serde_json::from_value::<tokenizers::PreTokenizerWrapper>(config.clone()).unwrap_err();
+        let ours: PreTokenizerConfig = serde_json::from_value(config).unwrap();
+        PreTokenizer::from_config(ours).unwrap_err();
+    }
+}
+
+/// Mistral's pipeline through the whole `Tokenizer` against HF: added tokens at
+/// the start of the input and inside it, characters that need byte fallback,
+/// inputs long enough for the parallel paths, and every encode entry point,
+/// with and without the segment cache.
+#[test]
+fn metaspace_full_tokenizer_matches_huggingface() {
+    use crate::AddedTokenPolicy;
+    use std::str::FromStr;
+    // Every pair of these characters merges, so any change in the text or in
+    // piece boundaries changes the ids.
+    let mut vocab = serde_json::Map::new();
+    vocab.insert("<unk>".into(), json!(0));
+    for b in 0..256 {
+        vocab.insert(format!("<0x{b:02X}>"), json!(vocab.len()));
+    }
+    let chars: Vec<char> = "\u{2581}etaoinshrdlTAI.,0中文".chars().collect();
+    for c in &chars {
+        vocab.insert(c.to_string(), json!(vocab.len()));
+    }
+    let mut merges = Vec::new();
+    for x in &chars {
+        for y in &chars {
+            vocab.insert(format!("{x}{y}"), json!(vocab.len()));
+            merges.push(json!([x.to_string(), y.to_string()]));
+        }
+    }
+    let first_added = vocab.len();
+    let added: Vec<Value> = [
+        ("<s>", false, false, true),
+        ("[INST]", false, false, true),
+        ("[/INST]", false, false, true),
+        ("<strip>", true, true, false),
+        ("tea", false, false, false),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (content, lstrip, rstrip, special))| {
+        json!({"id": first_added + i, "content": content, "single_word": false,
+            "lstrip": lstrip, "rstrip": rstrip, "normalized": false, "special": special})
+    })
+    .collect();
+
+    let mut rng = Rng::new(0x5eed_0d22);
+    let mut text = |parts: usize| {
+        let mut s = String::new();
+        for _ in 0..parts {
+            match rng.below(4) {
+                0 => {
+                    let words = 1 + rng.below(8);
+                    s.push_str(&prose(&mut rng, words));
+                }
+                1 => {
+                    let pieces = 1 + rng.below(4);
+                    s.push_str(&adversarial_text(&mut rng, pieces));
+                }
+                _ => s.push_str(rng.pick(&[
+                    "<s>",
+                    "[INST]",
+                    "[INST] ",
+                    " [/INST]",
+                    "<strip>",
+                    " <strip> ",
+                    "tea",
+                    " ",
+                    "  ",
+                    "\n",
+                    "\u{2581}",
+                    "中文",
+                ])),
+            }
+        }
+        s
+    };
+    let mut inputs: Vec<String> = (1..1500).map(|i| text(1 + i % 20)).collect();
+    inputs.extend(["", " ", "<s>", "<s>a", "<s> a", "a<s>a", " <strip> a"].map(String::from));
+    // Long, with many added tokens and with none.
+    inputs.push(text(40_000));
+    inputs.push(prose(&mut Rng::new(0x5eed_0d23), 60_000));
+    for long in &inputs[inputs.len() - 2..] {
+        assert!(long.len() > 256 * 1024, "{}", long.len());
+    }
+
+    let short = |s: &str| s.chars().take(60).collect::<String>();
+    let mut failures = Vec::new();
+    for pre_tokenizer in [
+        mistral_pre_tokenizer(),
+        metaspace('\u{2581}', "always", false),
+        metaspace('\u{2581}', "first", true),
+    ] {
+        let config = |added: &[Value]| {
+            json!({"version": "1.0", "truncation": null, "padding": null, "added_tokens": added,
+                "normalizer": null, "pre_tokenizer": pre_tokenizer, "post_processor": null,
+                "decoder": null, "model": {"type": "BPE", "dropout": null, "unk_token": "<unk>",
+                "continuing_subword_prefix": null, "end_of_word_suffix": null, "fuse_unk": true,
+                "byte_fallback": true, "ignore_merges": false, "vocab": vocab, "merges": merges}})
+        };
+        let json = config(&added);
+        let mut ours = Tokenizer::from_json(json.clone()).unwrap();
+        let mut hf = tokenizers::Tokenizer::from_str(&json.to_string()).unwrap();
+        let hf_plain = tokenizers::Tokenizer::from_str(&config(&[]).to_string()).unwrap();
+        let ids = |hf: &tokenizers::Tokenizer| -> Vec<Vec<u32>> {
+            inputs
+                .iter()
+                .map(|s| hf.encode(s.as_str(), false).unwrap().get_ids().to_vec())
+                .collect()
+        };
+        let want = ids(&hf);
+        hf.set_encode_special_tokens(true);
+        let want_skip_special = ids(&hf);
+        let want_ordinary = ids(&hf_plain);
+        // With the segment cache, twice, to also compare what it returns.
+        for cached in [false, true, true] {
+            if cached && ours.segment_cache_stats().is_none() {
+                ours.enable_segment_cache(1 << 24);
+            }
+            let tag = format!("{pre_tokenizer} cached={cached}");
+            let batch = ours.encode_batch(&inputs, false).unwrap();
+            for (i, input) in inputs.iter().enumerate() {
+                let skip_special = AddedTokenPolicy::SkipSpecial;
+                for (name, got, want) in [
+                    ("encode", ours.encode(input).unwrap(), &want[i]),
+                    ("encode_batch", batch[i].clone(), &want[i]),
+                    (
+                        "SkipSpecial",
+                        ours.encode_with_policy(input, false, skip_special).unwrap(),
+                        &want_skip_special[i],
+                    ),
+                    (
+                        "encode_ordinary",
+                        ours.encode_ordinary(input).unwrap(),
+                        &want_ordinary[i],
+                    ),
+                ] {
+                    if got != *want {
+                        failures.push(format!("{tag} {name} {:?}", short(input)));
+                    }
+                }
+            }
+        }
+        assert!(ours.segment_cache_stats().unwrap().hits > 0);
+    }
+    assert_no_failures("Metaspace pipelines through Tokenizer vs HF", &failures);
+}
+
 // ── Split incremental cache ─────────────────────────────────────────────────
 
 fn isolated_split(pattern: &str) -> PreTokenizer {
@@ -1850,11 +2068,6 @@ fn unsupported_components_are_rejected_with_a_clear_error() {
             "pre_tokenizer",
             "Punctuation",
             json!({"type": "Punctuation", "behavior": "Isolated"}),
-        ),
-        (
-            "pre_tokenizer",
-            "Metaspace",
-            json!({"type": "Metaspace", "replacement": "\u{2581}", "prepend_scheme": "always", "split": true}),
         ),
         (
             "pre_tokenizer",

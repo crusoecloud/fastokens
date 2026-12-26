@@ -9,11 +9,11 @@
 //! prefix cache cannot reuse them. This cache reuses them by content.
 //!
 //! A segment's ids depend on nothing but its normalized text: added tokens are
-//! hard boundaries, the normalizer runs per segment, and every pre-tokenizer in
-//! this crate and the model act on each split on its own, independent of its
-//! position in the input (a pre-tokenizer that treated the first split
-//! differently, like HF's `Metaspace` with `prepend_scheme: first`, would break
-//! this; none is implemented). Every hit is confirmed against the stored text,
+//! hard boundaries, the normalizer runs per segment, and the pre-tokenizer and
+//! the model act on each split on its own, independent of its position in the
+//! input. `Metaspace` with `prepend_scheme: first` treats the first split
+//! differently, so with it the segments are looked up by their pre-tokenized
+//! text instead. Every hit is confirmed against the stored text,
 //! so a hash collision is a miss, never a wrong answer, and the result is
 //! identical to encoding from scratch. Through `encode`, an input that is a
 //! single segment is not looked up, so plain-text traffic is unaffected;

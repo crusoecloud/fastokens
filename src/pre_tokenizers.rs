@@ -1,5 +1,6 @@
 pub(crate) mod byte_level;
 mod digits;
+mod metaspace;
 pub(crate) mod scan;
 pub(crate) mod scan_simd;
 mod split;
@@ -13,6 +14,7 @@ use crate::{
 pub use self::{
     byte_level::ByteLevel,
     digits::Digits,
+    metaspace::{Metaspace, PrependScheme},
     split::{Pcre2Limits, Split, SplitBehavior, SplitConfig},
 };
 
@@ -42,6 +44,7 @@ pub enum PreTokenizer {
     ByteLevel(ByteLevel),
     Split(Split),
     Digits(Digits),
+    Metaspace(Metaspace),
     Sequence(Vec<PreTokenizer>),
 }
 
@@ -63,6 +66,17 @@ impl PreTokenizer {
             PreTokenizerConfig::Digits { individual_digits } => {
                 Ok(Self::Digits(Digits::new(individual_digits)))
             }
+            PreTokenizerConfig::Metaspace {
+                replacement,
+                prepend_scheme,
+                add_prefix_space,
+                split,
+            } => Ok(Self::Metaspace(Metaspace::from_config(
+                replacement,
+                prepend_scheme,
+                add_prefix_space,
+                split,
+            )?)),
             PreTokenizerConfig::Sequence { pretokenizers } => {
                 let steps = pretokenizers
                     .into_iter()
@@ -87,12 +101,26 @@ impl PreTokenizer {
             Self::ByteLevel(bl) => bl.pre_tokenize(pts),
             Self::Split(s) => s.pre_tokenize(pts),
             Self::Digits(d) => d.pre_tokenize(pts),
+            Self::Metaspace(m) => {
+                m.pre_tokenize(pts);
+                Ok(())
+            }
             Self::Sequence(steps) => {
                 for step in steps {
                     step.pre_tokenize(pts)?;
                 }
                 Ok(())
             }
+        }
+    }
+
+    /// Whether the result for a text split depends on where the split is in the
+    /// input, and not only on its text.
+    pub(crate) fn depends_on_position(&self) -> bool {
+        match self {
+            Self::Metaspace(m) => m.prepend_scheme() == PrependScheme::First,
+            Self::ByteLevel(_) | Self::Split(_) | Self::Digits(_) => false,
+            Self::Sequence(steps) => steps.iter().any(Self::depends_on_position),
         }
     }
 }

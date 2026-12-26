@@ -962,7 +962,9 @@ impl Tokenizer {
         fn contains(pt: &PreTokenizer) -> bool {
             match pt {
                 PreTokenizer::ByteLevel(_) => true,
-                PreTokenizer::Split(_) | PreTokenizer::Digits(_) => false,
+                PreTokenizer::Split(_) | PreTokenizer::Digits(_) | PreTokenizer::Metaspace(_) => {
+                    false
+                }
                 PreTokenizer::Sequence(steps) => steps.iter().any(contains),
             }
         }
@@ -1565,8 +1567,9 @@ impl Tokenizer {
             // tokenizes the same way. One too long to ever be cached skips it
             // and keeps the in-place scan and the prefix cache.
             let seg_ids = match &self.segment_cache {
-                Some(cache) if !seg.allow_special && cache.can_cache(seg.text.len()) => self
-                    .tokenize_splits_cached(&self.build_pre_tokenized_ordinary(seg.text), cache)?,
+                Some(cache) if !seg.allow_special && cache.can_cache(seg.text.len()) => {
+                    self.tokenize_splits_cached(self.build_pre_tokenized_ordinary(seg.text), cache)?
+                }
                 _ => self.encode_pipeline(seg.text, policy(seg))?,
             };
             if ids.is_empty() {
@@ -1798,7 +1801,7 @@ impl Tokenizer {
         if let Some(cache) = &self.segment_cache
             && pts.splits().len() > 1
         {
-            return self.tokenize_splits_cached(&pts, cache);
+            return self.tokenize_splits_cached(pts, cache);
         }
 
         self.tokenize_pre_tokenized(pts)
@@ -1890,7 +1893,12 @@ impl Tokenizer {
         if let Some(ref pt) = self.pre_tokenizer {
             pt.pre_tokenize(&mut pts)?;
         }
+        self.tokenize_final_splits(pts)
+    }
 
+    /// Run the model on each split of a fully pre-tokenized input.
+    #[inline]
+    fn tokenize_final_splits(&self, mut pts: PreTokenizedString) -> Result<Vec<u32>, Error> {
         // 2b. Break each text split at unbridgeable byte-pair boundaries.
         //     Split at positions where adjacent bytes never appear together in
         //     any vocab token. This is provably output-preserving and provides
@@ -1961,11 +1969,26 @@ impl Tokenizer {
     /// walk over the splits ([`PreTokenizedString::tokenize`], in parallel for
     /// a large input), with each text split's ids taken from the cache or, on a
     /// miss, from [`Self::tokenize_split`].
+    ///
+    /// The cache only knows a split's text. A pre-tokenizer that also looks at
+    /// where the split is runs before the lookup, so the text has its result.
     fn tokenize_splits_cached(
         &self,
-        pts: &PreTokenizedString,
+        mut pts: PreTokenizedString,
         cache: &segment_cache::SegmentCache,
     ) -> Result<Vec<u32>, Error> {
+        if let Some(pt) = &self.pre_tokenizer
+            && pt.depends_on_position()
+        {
+            pt.pre_tokenize(&mut pts)?;
+            return pts.tokenize(|text, out| {
+                cache.encode(text, out, |out| {
+                    let ids = self.tokenize_final_splits(PreTokenizedString::from_text(text))?;
+                    out.extend_from_slice(&ids);
+                    Ok(())
+                })
+            });
+        }
         pts.tokenize(|text, out| cache.encode(text, out, |out| self.tokenize_split(text, out)))
     }
 

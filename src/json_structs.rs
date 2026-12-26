@@ -364,6 +364,7 @@ pub enum PreTokenizerConfig {
         replacement: char,
         prepend_scheme: Option<String>,
         add_prefix_space: Option<bool>,
+        split: Option<bool>,
     },
     Digits {
         #[serde(default)]

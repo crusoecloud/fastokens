@@ -114,6 +114,16 @@ fn configs() -> Vec<(&'static str, Build)> {
             }),
         ),
         (
+            "metaspace, first",
+            Box::new(|| {
+                segment_test_tokenizer(
+                    Value::Null,
+                    json!({"type": "Metaspace", "replacement": "Ġ", "prepend_scheme": "first",
+                        "split": false}),
+                )
+            }),
+        ),
+        (
             "lowercase, byte-level regex",
             Box::new(move || {
                 segment_test_tokenizer(json!({"type": "Lowercase"}), byte_level(true, false))
