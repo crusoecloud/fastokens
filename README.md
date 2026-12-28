@@ -208,6 +208,14 @@ size (`1` disables parallelism). Idle workers poll for new work for 50 µs
 before sleeping, which bridges back-to-back calls; `FASTOKENS_SPIN_US=<µs>`
 changes that (`0` sleeps at once).
 
+### Transparent huge pages (Linux)
+
+By default, fastokens requests transparent huge pages for lookup tables of
+2 MiB or more. If memory compaction stalls encoding when per-thread caches are
+allocated or grow, set `FASTOKENS_HUGEPAGES=0` before the first such
+allocation. This requests `MADV_NOHUGEPAGE` (best effort) for those mappings
+only, even when the system policy is `always`.
+
 ### PCRE2 resource limits
 
 PCRE2 resource limits can be set when constructing a tokenizer to guard against
