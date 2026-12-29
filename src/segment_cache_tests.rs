@@ -38,7 +38,7 @@ fn scan_test_tokenizer(pattern: &str) -> Tokenizer {
 /// with the given normalizer and pre-tokenizer, a special added token, a
 /// non-special one that strips surrounding whitespace, and a special one
 /// matched on the normalized text (HF's two-stage matching).
-fn segment_test_json(normalizer: Value, pre_tokenizer: Value) -> Value {
+pub(crate) fn segment_test_json(normalizer: Value, pre_tokenizer: Value) -> Value {
     let mut alphabet: Vec<char> = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
         .into_iter()
         .collect();
@@ -77,10 +77,10 @@ fn segment_test_tokenizer(normalizer: Value, pre_tokenizer: Value) -> Tokenizer 
     Tokenizer::from_json(segment_test_json(normalizer, pre_tokenizer)).unwrap()
 }
 
-type Build = Box<dyn Fn() -> Tokenizer + Sync>;
+pub(crate) type Build = Box<dyn Fn() -> Tokenizer + Sync>;
 
 /// One tokenizer per encode path, each built fresh by its closure.
-fn configs() -> Vec<(&'static str, Build)> {
+pub(crate) fn configs() -> Vec<(&'static str, Build)> {
     let byte_level = |regex: bool, prefix: bool| json!({"type": "ByteLevel", "add_prefix_space": prefix, "trim_offsets": true, "use_regex": regex});
     let split = |regex: &str| json!({"type": "Split", "pattern": {"Regex": regex}, "behavior": "Isolated", "invert": false});
     vec![
@@ -145,7 +145,7 @@ fn configs() -> Vec<(&'static str, Build)> {
 /// The added tokens a request stream for `tok` is wrapped in. `<|C|>` is
 /// `<|c|>` once lowercased: the Lowercase config matches it as that normalized
 /// token, the others encode it as text.
-fn specials_of(tok: &Tokenizer) -> Vec<&'static str> {
+pub(crate) fn specials_of(tok: &Tokenizer) -> Vec<&'static str> {
     if tok.token_to_id("<|a|>").is_some() {
         vec!["<|a|>", "<|b|>", "<|c|>", "<|C|>"]
     } else {

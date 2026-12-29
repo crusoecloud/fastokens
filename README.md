@@ -186,9 +186,9 @@ segments, tool outputs typically: 64 MiB caches segments of up to about 500 KB.
 `encode` does not look up inputs without special tokens, so plain-text traffic
 is unaffected; `encode_segments` looks up each untrusted segment short enough
 to be cached. A `copy.deepcopy` of the tokenizer `patch_transformers` installs
-shares the original's cache and budget (`Tokenizer::share_segment_cache_from`
-in Rust), so a serving stack that keeps a pool of copies warms one cache, not
-one per copy, and the copies report the same counters; `add_tokens` moves the
+shares the original's cache and budget, as does `Tokenizer::clone` in Rust, so
+a serving stack that keeps a pool of copies warms one cache, not one per copy,
+and the copies report the same counters; `add_tokens` moves the
 tokenizer it is called on to a fresh cache of the same budget, whose counters
 start from zero. `segment_cache_stats()` (Rust and Python) reports hits,
 misses, their bytes and the cache's size. On a

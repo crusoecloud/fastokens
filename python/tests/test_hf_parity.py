@@ -338,6 +338,138 @@ def test_copies_keep_truncation_and_padding_disabled():
         ]
 
 
+def byte_level_config(**changes):
+    """A byte-level BPE over the whole byte alphabet, with a few merges."""
+    alphabet = sorted(hf_tokenizers.pre_tokenizers.ByteLevel.alphabet())
+    vocab = {c: i for i, c in enumerate(alphabet)}
+    merges = ["Ġ t", "h e", "Ġt he", "i n", "in g", "l l", "o r"]
+    for merge in merges:
+        vocab[merge.replace(" ", "")] = len(vocab)
+    config = json.loads(tokenizer_json())
+    config["model"].update(vocab=vocab, merges=merges)
+    config.update(
+        added_tokens=[special(len(vocab), "<|sep|>")],
+        post_processor=None,
+        decoder={
+            "type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": True,
+        },
+        **changes,
+    )
+    return json.dumps(config)
+
+
+def byte_level(use_regex):
+    return {
+        "type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": use_regex,
+    }
+
+
+# One per encode path: the scanner, a regex Split fused with byte-level, and the
+# general path.
+COPY_CONFIGS = {
+    "scanner": byte_level_config(pre_tokenizer=byte_level(True)),
+    "split": byte_level_config(
+        pre_tokenizer={
+            "type": "Sequence",
+            "pretokenizers": [
+                {
+                    "type": "Split",
+                    "pattern": {"Regex": r"\s?\w+|\s+|[^\s\w]+"},
+                    "behavior": "Isolated",
+                    "invert": False,
+                },
+                byte_level(False),
+            ],
+        },
+    ),
+    "general": tokenizer_json(),
+    "nfc": byte_level_config(normalizer={"type": "NFC"}, pre_tokenizer=byte_level(True)),
+    "lowercase": byte_level_config(
+        normalizer={"type": "Lowercase"}, pre_tokenizer=byte_level(True)
+    ),
+}
+COPY_TEXTS = [
+    "the thing NEW in the hall <|sep|> or New tokens: new, more",
+    "nothing here",
+    *(f"line {i}: the other thing, {i * 7919} words in all" for i in range(40)),
+]
+
+
+@pytest.mark.parametrize("name", COPY_CONFIGS)
+def test_added_tokens_on_a_deep_copy_match_hf(name):
+    """`normalized` tokens match the normalized text, others the raw text; the
+    copies encode with word caches already filled through each other. Decoding
+    is compared with a tokenizer loaded on its own."""
+    from fastokens._compat import _TokenizerShim
+
+    def check(shim, hf, loaded):
+        for text in COPY_TEXTS:
+            want = hf.encode(text, add_special_tokens=False).ids
+            assert shim.encode(text, add_special_tokens=False).ids == want, text
+            for skip in (False, True):
+                assert shim.decode(want, skip_special_tokens=skip) == loaded.decode(
+                    want, skip_special_tokens=skip
+                )
+        assert shim.get_vocab_size() == hf.get_vocab_size()
+        for token in ("NEW", "other", "the"):
+            assert shim.token_to_id(token) == hf.token_to_id(token), token
+
+    config = COPY_CONFIGS[name]
+    shims = [_TokenizerShim(config)]
+    shims += [copy.deepcopy(shims[0]) for _ in range(5)]
+    hfs = [hf_tokenizers.Tokenizer.from_str(config) for _ in shims]
+    loaded = [_TokenizerShim(config) for _ in shims]
+    for toks in zip(shims, hfs, loaded):
+        check(*toks)
+    AddedToken = hf_tokenizers.AddedToken
+    batches = {
+        1: [AddedToken("NEW", normalized=True)],
+        2: [AddedToken("NEW", normalized=False), AddedToken("other", special=True)],
+        3: [AddedToken("other", normalized=True, lstrip=True)],
+    }
+    for i, tokens in batches.items():
+        assert shims[i].add_tokens(tokens) == hfs[i].add_tokens(tokens)
+        loaded[i].add_tokens(tokens)
+    for _ in range(2):
+        for toks in zip(shims, hfs, loaded):
+            check(*toks)
+    for i in batches:
+        for clone in (copy.deepcopy(shims[i]), pickle.loads(pickle.dumps(shims[i]))):
+            check(clone, hfs[i], loaded[i])
+
+
+@pytest.mark.parametrize("name", COPY_CONFIGS)
+def test_a_pool_of_deep_copies_matches_hf_on_threads(name):
+    """As a serving stack uses them: more copies than a thread has word caches,
+    each call borrowing the next one, while other threads copy and extend."""
+    import queue
+
+    from fastokens._compat import _TokenizerShim
+
+    shim = _TokenizerShim(COPY_CONFIGS[name])
+    hf = hf_tokenizers.Tokenizer.from_str(COPY_CONFIGS[name])
+    want = [hf.encode(text, add_special_tokens=False).ids for text in COPY_TEXTS]
+    pool = queue.Queue()
+    for tok in [shim, *(copy.deepcopy(shim) for _ in range(5))]:
+        pool.put(tok)
+
+    def call(i):
+        k = i % len(COPY_TEXTS)
+        tok = pool.get()
+        try:
+            if i % 16 == 0:
+                extended = copy.deepcopy(tok)
+                extended.add_tokens(["the", f"<|{i}|>"])
+                extended.encode(COPY_TEXTS[k], add_special_tokens=False)
+            return k, tok.encode_batch([COPY_TEXTS[k]], add_special_tokens=False)[0].ids
+        finally:
+            pool.put(tok)
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        for k, ids in executor.map(call, range(800)):
+            assert ids == want[k]
+
+
 def test_reads_pickles_from_fastokens_0_3_3():
     """0.3.3 wrote truncation/padding into the JSON with HF's Python names."""
     from fastokens._compat import _TokenizerShim

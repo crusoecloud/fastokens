@@ -744,20 +744,23 @@ impl<'a> EncodeSegment<'a> {
 }
 
 /// An LLM tokenizer backed by `tokenizer.json`.
+///
+/// The components that encoding only reads are behind an `Arc`, so that a clone
+/// shares them (see the `Clone` implementation).
 pub struct Tokenizer {
-    added_tokens: Option<AddedTokens>,
+    added_tokens: Option<Arc<AddedTokens>>,
     /// HF's two-stage added-token matching, present when there is a normalizer
     /// and some added token is `normalized` (see [`NormSplit`]); otherwise one
     /// raw-text pass over [`Self::added_tokens`] is exact.
-    norm_split: Option<NormSplit>,
-    normalizer: Option<Normalizer>,
-    pre_tokenizer: Option<PreTokenizer>,
-    model: Model,
-    post_processor: Option<PostProcessor>,
-    decoder: Option<Decoder>,
+    norm_split: Option<Arc<NormSplit>>,
+    normalizer: Option<Arc<Normalizer>>,
+    pre_tokenizer: Option<Arc<PreTokenizer>>,
+    model: Arc<Model>,
+    post_processor: Option<Arc<PostProcessor>>,
+    decoder: Option<Arc<Decoder>>,
     /// When the pre-tokenizer is `Sequence([Split, ByteLevel(bulk)])`,
     /// we store a Split-only pre-tokenizer and fuse ByteLevel into BPE.
-    split_only: Option<PreTokenizer>,
+    split_only: Option<Arc<PreTokenizer>>,
     /// The scanner family for the fused scan+BPE fast path, if the pre-tokenizer
     /// is recognized. Covers both the single-`Split` tiktoken families (via
     /// [`Split::scan_kind`]) and DeepSeek's multi-`Split` sequence (where
@@ -767,7 +770,7 @@ pub struct Tokenizer {
     /// Optional whole-input encoding cache; `None` (off) unless enabled.
     input_cache: Option<Mutex<InputCache>>,
     /// Optional cache of text-segment encodings; `None` (off) unless enabled.
-    /// May be shared with copies (see [`Self::share_segment_cache_from`]).
+    /// Shared with clones (see also [`Self::share_segment_cache_from`]).
     segment_cache: Option<Arc<segment_cache::SegmentCache>>,
     /// Whether to run vocab-aware (unbridgeable-bigram) splitting on encode.
     /// True for metaspace models (e.g. Gemma) whose pre-tokenizer is a no-op
@@ -847,6 +850,38 @@ impl NormSplit {
     }
 }
 
+/// A clone shares the model, its caches and every other component that encoding
+/// only reads, so it costs little time or memory. [`Tokenizer::add_tokens`] and
+/// the setters replace a component or setting in the tokenizer they are called
+/// on; its clones stay as they were.
+///
+/// The segment cache is shared too, until `add_tokens` or
+/// [`Tokenizer::enable_segment_cache`] gives one of the clones another. The
+/// prefix cache is not: a clone starts with an empty one of the same capacity.
+impl Clone for Tokenizer {
+    fn clone(&self) -> Self {
+        Self {
+            added_tokens: self.added_tokens.clone(),
+            norm_split: self.norm_split.clone(),
+            normalizer: self.normalizer.clone(),
+            pre_tokenizer: self.pre_tokenizer.clone(),
+            model: self.model.clone(),
+            post_processor: self.post_processor.clone(),
+            decoder: self.decoder.clone(),
+            split_only: self.split_only.clone(),
+            scan_kind: self.scan_kind,
+            input_cache: self
+                .input_cache
+                .as_ref()
+                .map(|cache| Mutex::new(InputCache::new(cache.lock().unwrap().capacity))),
+            segment_cache: self.segment_cache.clone(),
+            needs_vocab_splitting: self.needs_vocab_splitting,
+            truncation: self.truncation.clone(),
+            padding: self.padding.clone(),
+        }
+    }
+}
+
 impl Tokenizer {
     /// Build the pipeline steps from a parsed JSON config.
     fn build(json: TokenizerJson) -> Result<Self, Error> {
@@ -901,14 +936,14 @@ impl Tokenizer {
         let segment_cache = segment_cache::from_env().filter(|_| !model.has_dropout());
 
         Ok(Self {
-            added_tokens,
-            norm_split,
-            normalizer,
-            pre_tokenizer,
-            model,
-            post_processor,
-            decoder,
-            split_only,
+            added_tokens: added_tokens.map(Arc::new),
+            norm_split: norm_split.map(Arc::new),
+            normalizer: normalizer.map(Arc::new),
+            pre_tokenizer: pre_tokenizer.map(Arc::new),
+            model: Arc::new(model),
+            post_processor: post_processor.map(Arc::new),
+            decoder: decoder.map(Arc::new),
+            split_only: split_only.map(Arc::new),
             scan_kind,
             input_cache: input_cache_from_env(),
             segment_cache,
@@ -1090,14 +1125,14 @@ impl Tokenizer {
         let segment_cache = segment_cache::from_env().filter(|_| !model.has_dropout());
 
         Ok(Self {
-            added_tokens,
+            added_tokens: added_tokens.map(Arc::new),
             norm_split: None,
             normalizer: None,
-            pre_tokenizer,
-            model,
+            pre_tokenizer: pre_tokenizer.map(Arc::new),
+            model: Arc::new(model),
             post_processor: None,
-            decoder,
-            split_only,
+            decoder: decoder.map(Arc::new),
+            split_only: split_only.map(Arc::new),
             scan_kind,
             input_cache: input_cache_from_env(),
             segment_cache,
@@ -1178,7 +1213,7 @@ impl Tokenizer {
 
     /// Return the normalizer, if any.
     pub fn normalizer(&self) -> Option<&Normalizer> {
-        self.normalizer.as_ref()
+        self.normalizer.as_deref()
     }
 
     fn merge_added_tokens(
@@ -1229,12 +1264,12 @@ impl Tokenizer {
 
     /// Return the pre-tokenizer, if any.
     pub fn pre_tokenizer(&self) -> Option<&PreTokenizer> {
-        self.pre_tokenizer.as_ref()
+        self.pre_tokenizer.as_deref()
     }
 
     /// Return the post-processor, if any.
     pub fn post_processor(&self) -> Option<&PostProcessor> {
-        self.post_processor.as_ref()
+        self.post_processor.as_deref()
     }
 
     /// Return the tokenization model.
@@ -1244,12 +1279,12 @@ impl Tokenizer {
 
     /// Return the compiled added-token set, if any.
     pub fn added_tokens(&self) -> Option<&AddedTokens> {
-        self.added_tokens.as_ref()
+        self.added_tokens.as_deref()
     }
 
     /// The added-vocabulary entries, in declaration order.
     pub fn added_token_configs(&self) -> &[AddedTokenConfig] {
-        self.added_tokens.as_ref().map_or(&[], AddedTokens::configs)
+        self.added_tokens().map_or(&[], AddedTokens::configs)
     }
 
     /// Extend the vocabulary with `tokens`, returning the entries created or
@@ -1337,9 +1372,9 @@ impl Tokenizer {
         // Compile before committing: a rejected set must leave the tokenizer as
         // it was rather than half-extended.
         let added_tokens = AddedTokens::from_configs(&configs).map_err(Error::Model)?;
-        let norm_split = NormSplit::build(added_tokens.as_ref(), self.normalizer.as_ref())?;
-        self.added_tokens = added_tokens;
-        self.norm_split = norm_split;
+        let norm_split = NormSplit::build(added_tokens.as_ref(), self.normalizer())?;
+        self.added_tokens = added_tokens.map(Arc::new);
+        self.norm_split = norm_split.map(Arc::new);
 
         // Cached encodings were produced against the previous vocabulary. The
         // segment cache may be shared with copies that keep that vocabulary,
@@ -1356,7 +1391,7 @@ impl Tokenizer {
 
     /// Return the decoder, if any.
     pub fn decoder(&self) -> Option<&Decoder> {
-        self.decoder.as_ref()
+        self.decoder.as_deref()
     }
 
     // ── Encoding ─────────────────────────────────────────────────────
@@ -2067,12 +2102,12 @@ impl Tokenizer {
     /// Replace the post-processor.  Called when transformers dynamically
     /// updates the post-processor (e.g. for `add_bos_token=True`).
     pub fn set_post_processor(&mut self, pp: Option<PostProcessor>) {
-        self.post_processor = pp;
+        self.post_processor = pp.map(Arc::new);
     }
 
     /// Replace the normalizer.
     pub fn set_normalizer(&mut self, normalizer: Option<Normalizer>) {
-        self.normalizer = normalizer;
+        self.normalizer = normalizer.map(Arc::new);
     }
 
     /// Post-process model ids (or a [`post_processors::ProcessedEncoding`] of
@@ -4992,6 +5027,9 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod clone_tests;
 
 #[cfg(test)]
 mod ordinary_tests;

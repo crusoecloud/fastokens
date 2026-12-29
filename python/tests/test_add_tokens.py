@@ -152,6 +152,70 @@ def test_added_tokens_survive_serialization(shim):
         assert clone.get_added_tokens_decoder()[id].content == "<|pad|>"
 
 
+def test_deep_copy_does_not_load_the_tokenizer_again(shim, monkeypatch):
+    """The copy shares the model, so a pool of copies has one between them."""
+    shim.add_tokens(["<|pad|>"])
+    monkeypatch.setattr("fastokens._compat.Tokenizer", None)
+    clone = copy.deepcopy(shim)
+    assert clone.encode("a<|pad|>").ids == shim.encode("a<|pad|>").ids
+    assert clone.to_str() == shim.to_str()
+
+
+def vocabulary(tok):
+    size = tok.get_vocab_size()
+    return size, tok.get_vocab(), [tok.id_to_token(id) for id in range(size + 1)]
+
+
+@pytest.mark.parametrize("extended", ["copy", "original"])
+def test_deep_copies_extend_their_vocabularies_independently(shim, extended):
+    text = "a<|pad|>b<think>"
+    clone = copy.deepcopy(shim)
+    tok, other = (clone, shim) if extended == "copy" else (shim, clone)
+    before, ids = vocabulary(other), other.encode(text, add_special_tokens=False).ids
+    assert tok.encode(text, add_special_tokens=False).ids == ids
+
+    # One id, different tokens: neither may see the other's.
+    assert tok.add_special_tokens(["<|pad|>", "<think>"]) == 2
+    assert vocabulary(other) == before
+    assert other.add_tokens(["<|other|>"]) == 1
+    assert tok.get_vocab_size() == other.get_vocab_size() == DECLARED_SIZE + 1
+    pad = tok.token_to_id("<|pad|>")
+    assert (tok.id_to_token(pad), other.id_to_token(pad)) == ("<|pad|>", "<|other|>")
+    assert tok.token_to_id("<|other|>") is None and other.token_to_id("<|pad|>") is None
+
+    think = shim.token_to_id("<think>")
+    assert tok.encode(text, add_special_tokens=False).ids == [
+        BASE_VOCAB["a"], pad, BASE_VOCAB["b"], think,
+    ]
+    assert other.encode(text, add_special_tokens=False).ids == ids
+    # `<think>` is special on one side only.
+    assert tok.decode([pad, think], skip_special_tokens=False) == "<|pad|><think>"
+    assert tok.decode([pad, think], skip_special_tokens=True) == ""
+    assert other.decode([pad, think], skip_special_tokens=True) == "<|other|><think>"
+
+
+def test_copies_of_an_extended_copy_keep_its_vocabulary(shim):
+    first = copy.deepcopy(shim)
+    first.add_tokens(["<|one|>"])
+    second = copy.deepcopy(first)
+    second.add_special_tokens(["<|two|>"])
+    text = "a<|one|>b<|two|>c"
+    want = second.encode(text, add_special_tokens=False).ids
+    assert [second.id_to_token(id) for id in want] == ["a", "<|one|>", "b", "<|two|>", "c"]
+    for tok in (
+        copy.deepcopy(second),
+        copy.copy(second),
+        pickle.loads(pickle.dumps(second)),
+        pickle.loads(pickle.dumps(copy.deepcopy(second))),
+        copy.deepcopy(pickle.loads(pickle.dumps(second))),
+    ):
+        assert vocabulary(tok) == vocabulary(second)
+        assert tok.encode(text, add_special_tokens=False).ids == want
+        assert tok.to_str() == second.to_str()
+    assert first.token_to_id("<|two|>") is None
+    assert shim.get_vocab_size() == DECLARED_SIZE
+
+
 def test_encode_special_tokens_splits_only_special_tokens(shim):
     """`transformers` sets this flag for `split_special_tokens=True`."""
     eot = shim.token_to_id("<|endoftext|>")

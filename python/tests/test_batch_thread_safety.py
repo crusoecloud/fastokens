@@ -1,6 +1,7 @@
 """Batch encoding must release the state lock before reacquiring the GIL."""
 
 import array
+import copy
 import faulthandler
 import json
 import os
@@ -16,8 +17,12 @@ from fastokens._native import Tokenizer
 
 
 def _tokenizer():
+    return Tokenizer.from_json_str(_tokenizer_json())
+
+
+def _tokenizer_json():
     # Local fixture: no model downloads are needed in the child processes.
-    return Tokenizer.from_json_str(json.dumps({
+    return json.dumps({
         "version": "1.0",
         "added_tokens": [],
         "normalizer": None,
@@ -34,7 +39,7 @@ def _tokenizer():
             "vocab": {"a": 0, "b": 1, "[PAD]": 2},
             "merges": [],
         },
-    }))
+    })
 
 
 # A two-thread pool in the child: a batch of a few MB is then large enough for
@@ -124,6 +129,62 @@ def _large_flat_batch():
     faulthandler.cancel_dump_traceback_later()
 
 
+def _copy_while_encoding_and_mutating():
+    # A copy takes the state's read lock with the GIL held, against encoders
+    # that hold it without the GIL and mutators waiting to write.
+    from fastokens._compat import _TokenizerShim
+
+    faulthandler.dump_traceback_later(50, exit=True)
+    shim = _TokenizerShim(_tokenizer_json())
+    texts = ["ab " * 20_000, "a"]
+    want = [shim.encode(text).ids for text in texts]
+    done = threading.Event()
+    errors = []
+    counts = [0] * 4
+
+    def run(k, step):
+        try:
+            while not done.is_set():
+                step()
+                counts[k] += 1
+        except BaseException as exc:
+            errors.append(exc)
+
+    def encode():
+        assert [len(e.ids) for e in shim.encode_batch(texts)][0] in (32, len(want[0]))
+
+    def mutate():
+        shim.enable_truncation(max_length=32)
+        shim.no_truncation()
+        time.sleep(0.0001)
+
+    def clone():
+        tok = copy.deepcopy(shim)
+        tok.no_truncation()
+        tok.add_tokens(["ab"])
+        assert tok.encode("ab a").ids == [3, 0]
+
+    threads = [
+        threading.Thread(target=run, args=args, daemon=True)
+        for args in enumerate([encode, encode, mutate, clone])
+    ]
+    for thread in threads:
+        thread.start()
+    time.sleep(2)
+    done.set()
+    for thread in threads:
+        thread.join()
+    assert not errors, errors
+    assert all(counts), counts
+    assert [e.ids for e in shim.encode_batch(texts)] == want
+    faulthandler.cancel_dump_traceback_later()
+
+
+def test_copying_while_encoding_and_mutating():
+    result = _child("copy")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 @pytest.mark.parametrize("encoder", ["encode_batch", "encode_batch_flat"])
 @pytest.mark.parametrize("mutator", [
     "enable_padding", "no_padding", "enable_truncation", "no_truncation",
@@ -176,5 +237,7 @@ def test_batch_padding_and_truncation(direction, length):
 if __name__ == "__main__":
     if sys.argv[1] == "large_flat_batch":
         _large_flat_batch()
+    elif sys.argv[1] == "copy":
+        _copy_while_encoding_and_mutating()
     else:
         _encode_while_mutating(*sys.argv[1:])

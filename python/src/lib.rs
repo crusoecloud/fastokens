@@ -1965,19 +1965,15 @@ impl PyTokenizer {
         Ok(Some(d))
     }
 
-    /// Share `other`'s segment cache, replacing any current one, or run
-    /// without one if `other` has none. Only for a copy of `other`, which
-    /// tokenizes identically: a hit is checked against the segment text, not
-    /// the vocabulary. The shim's `__deepcopy__` calls it. Takes `other`'s
-    /// read lock and then this tokenizer's write lock, both with the GIL held,
-    /// so no other call can hold one of them and wait for the other.
-    #[pyo3(name = "_share_segment_cache_from")]
-    fn share_segment_cache_from(&self, other: PyRef<'_, Self>) {
-        if std::ptr::eq(self, &*other) {
-            return;
-        }
-        let other = other.read();
-        self.write().inner.share_segment_cache_from(&other.inner);
+    /// A copy that shares the model and every other component encoding only
+    /// reads, with settings and added tokens of its own (see
+    /// `fastokens::Tokenizer`'s `Clone`). The shim's `__deepcopy__` calls it.
+    fn _copy(&self) -> Self {
+        let state = self.read();
+        Self::with_state(TokenizerState {
+            inner: state.inner.clone(),
+            post_processor_json: state.post_processor_json.clone(),
+        })
     }
 }
 
