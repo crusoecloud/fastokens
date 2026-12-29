@@ -84,8 +84,6 @@ class _TokenizerShim:
                 f"got {type(src).__name__}"
             )
         self._encode_special_tokens: bool = False
-        # Whether add_tokens has grown the vocabulary past what `_json` holds.
-        self._vocab_extended: bool = False
 
     # -- Pickle / copy --------------------------------------------------
 
@@ -120,18 +118,9 @@ class _TokenizerShim:
         memo[id(self)] = new
         new._json = self._json
         new._pcre2_options = dict(self._pcre2_options)
-        # Once the vocabulary has been extended the source JSON is no longer
-        # the whole tokenizer, so the copy has to be built from the live state.
-        source = self.to_str() if self._vocab_extended else self._json
-        new._vocab_extended = self._vocab_extended
-        new._fast = Tokenizer.from_json_str(source, **new._pcre2_options)
-        # One segment cache for a tokenizer and its copies (a serving stack
-        # keeps a pool of copies): what one encodes is a hit for the others.
-        new._fast._share_segment_cache_from(self._fast)
-        # `source` may still declare settings that have since been disabled.
-        new.truncation = self.truncation
-        new.padding = self.padding
-        new.post_processor = self.post_processor
+        # The copy shares the model and its caches (a serving stack keeps a
+        # pool of copies); added tokens and settings are its own from here on.
+        new._fast = self._fast._copy()
         new._encode_special_tokens = self._encode_special_tokens
         if hasattr(self, "_special_prefix"):
             new._special_prefix = list(self._special_prefix)
@@ -450,10 +439,7 @@ class _TokenizerShim:
 
     def _add_tokens(self, tokens, special: bool) -> int:
         specs = [self._coerce_token(token, special) for token in tokens]
-        added = self._fast.add_tokens(specs)
-        if added:
-            self._vocab_extended = True
-        return len(added)
+        return len(self._fast.add_tokens(specs))
 
     @staticmethod
     def _coerce_token(token, special: bool):

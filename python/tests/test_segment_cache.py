@@ -250,7 +250,7 @@ def test_add_tokens_moves_a_copy_to_its_own_cache(hf):
     assert shim.segment_cache_stats()["entries"] == entries
 
 
-def test_a_copy_of_an_uncached_tokenizer_has_no_cache(hf, plain):
+def test_a_copy_of_an_uncached_tokenizer_has_no_cache(hf):
     from fastokens._compat import _TokenizerShim
 
     shim = _TokenizerShim(tokenizer_json())
@@ -258,21 +258,13 @@ def test_a_copy_of_an_uncached_tokenizer_has_no_cache(hf, plain):
     assert shim.segment_cache_stats() is None and clone.segment_cache_stats() is None
     request = chat_requests(6, turns=3)[-1]
     assert clone.encode(request, add_special_tokens=False).ids == hf.encode(request, add_special_tokens=False).ids
-    # Through the binding directly: sharing with itself changes nothing, and
-    # sharing from a tokenizer without a cache turns a copy's cache off.
-    tok = cached()
-    assert tok.encode(request).ids == plain.encode(request).ids
-    stats = tok.segment_cache_stats()
-    tok._share_segment_cache_from(tok)
-    assert tok.segment_cache_stats() == stats
-    tok._share_segment_cache_from(plain)
-    assert tok.segment_cache_stats() is None
-    assert tok.encode(request).ids == plain.encode(request).ids
+    # Turning the copy's cache on leaves the original without one.
+    clone.enable_segment_cache(MIB)
+    assert clone.encode(request, add_special_tokens=False).ids == hf.encode(request, add_special_tokens=False).ids
+    assert clone.segment_cache_stats()["misses"] > 0 and shim.segment_cache_stats() is None
 
 
-def test_a_copy_with_a_cache_of_its_own_joins_the_original(monkeypatch, hf):
-    # With the env var set, every tokenizer starts with a cache of its own; a
-    # deep copy drops that one for the original's.
+def test_a_copy_shares_the_cache_the_env_var_turned_on(monkeypatch, hf):
     from fastokens._compat import _TokenizerShim
 
     monkeypatch.setenv("FASTOKENS_SEGMENT_CACHE", "1")

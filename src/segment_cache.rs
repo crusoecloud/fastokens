@@ -253,8 +253,8 @@ pub struct SegmentCacheStats {
 }
 
 /// Content-addressed cache of text-segment encodings. See the module docs.
-/// A tokenizer holds it in an `Arc` so that its copies can share it
-/// ([`crate::Tokenizer::share_segment_cache_from`]).
+/// A tokenizer holds it in an `Arc` so that its clones share it (see also
+/// [`crate::Tokenizer::share_segment_cache_from`]).
 pub(crate) struct SegmentCache {
     shards: Box<[Mutex<Shard>]>,
     /// Byte budget of each shard's young generation; the old generation is at
