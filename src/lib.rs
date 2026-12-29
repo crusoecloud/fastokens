@@ -371,8 +371,8 @@ mod hf_hub_support {
                     .special_tokens
                     .into_iter()
                     .map(|(content, id)| {
-                        by_id.get(&id).map_or_else(
-                            || AddedTokenConfig {
+                        by_id.get(&id).map_or(
+                            AddedTokenConfig {
                                 id,
                                 content,
                                 single_word: false,
