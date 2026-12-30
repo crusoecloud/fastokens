@@ -528,7 +528,7 @@ mod tests {
 
         let long = "efgefgefgefgefgefg";
         let ranks: Vec<(Vec<u8>, u32)> = [
-            "a", "b", "c", "d", " ", "bcd", "abc", "bc", "e", "f", "g", "efg", long,
+            "a", "b", "c", "d", " ", "bcd", "abc", "bc", "e", "f", "g", "efg", long, "aa",
         ]
         .iter()
         .zip(0..)
@@ -541,6 +541,7 @@ mod tests {
             ("dabc", vec![3, 6]),
             ("abcd", vec![0, 5]),
             ("abcbcd", vec![6, 5]),
+            ("aabc", vec![0, 6]),
             ("efg", vec![11]),
             ("defg", vec![3, 8, 9, 10]),
             ("abc efg", vec![6, 4, 11]),
