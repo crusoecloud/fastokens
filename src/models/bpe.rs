@@ -775,19 +775,6 @@ impl LongSlot {
     };
 }
 
-/// A [`PretokenCache`] image pre-filled with every short vocab entry, each
-/// valued with exactly what a cold miss on its bytes computes
-/// ([`Bpe::miss_value_into`]). A thread's cache starts from it when it binds to
-/// the model outside a parallel job ([`Bpe::pt_seed`]), so a pretoken that is a
-/// whole vocab word — most first-seen words in running text — is a hit on the
-/// hot path instead of a miss.
-struct PtSeed {
-    cap: usize,
-    len: usize,
-    slots: HugeTable<PtEntry>,
-    spill: Vec<u32>,
-}
-
 struct PretokenCache {
     bpe_id: usize,
     mask: usize,
@@ -800,10 +787,10 @@ struct PretokenCache {
     /// [`Bpe::tokenize_scanned_segment`]'s span buffer, kept across calls: a
     /// fresh one is ~9 KB of zero fill, the bulk of a short input's fixed cost.
     span_chunk: Option<Box<SpanChunk>>,
-    /// Holds the model's [`PtSeed`] (every whole short vocab word), so a miss is
-    /// known not to be one: the `ignore_merges` fold probe is skipped. Cleared
-    /// with the table.
-    seeded: bool,
+    /// Slots of the model's [`Bpe::pt_seed`] (at most `max_cap`), if misses look there
+    /// first; 0 for a cache bound within a parallel job, or a model without a seed.
+    /// The seed holds every fold entry, so these misses skip the fold probe.
+    seed_cap: usize,
     /// Slots the table grows to at most, before it clears instead.
     max_cap: usize,
 }
@@ -823,7 +810,10 @@ impl PretokenCache {
 
     /// A cache that grows to at most `1 << max_bits` slots.
     fn with_max_bits(max_bits: usize) -> Self {
-        let cap = 1usize << PRETOKEN_CACHE_MIN_BITS;
+        Self::with_cap(1 << PRETOKEN_CACHE_MIN_BITS, 1 << max_bits)
+    }
+
+    fn with_cap(cap: usize, max_cap: usize) -> Self {
         Self {
             bpe_id: 0,
             mask: cap - 1,
@@ -833,57 +823,45 @@ impl PretokenCache {
             spill: Vec::new(),
             long: LongCache::new(),
             span_chunk: None,
-            seeded: false,
-            max_cap: 1 << max_bits,
+            seed_cap: 0,
+            max_cap,
         }
     }
 
     fn clear(&mut self) {
-        for e in self.slots.iter_mut() {
-            e.key = 0;
+        // A new cache is bound through here too: no pass over its empty 2 MiB.
+        if self.len > 0 {
+            for e in self.slots.iter_mut() {
+                e.key = 0;
+            }
         }
         self.spill.clear();
         self.len = 0;
         self.long.clear();
-        self.seeded = false;
     }
 
     /// Switch this thread's cache to another tokenizer's model: its entries are
-    /// meaningless now. With a `seed` the table becomes a copy of it; otherwise a
-    /// grown table is dropped for a fresh minimum-size one — zeroing up to 64 MiB
-    /// would cost the new model's first encode more than a lazily-zeroed
-    /// allocation, and the new model starts from a compact table.
-    fn reset_for(&mut self, bpe_id: usize, seed: Option<&PtSeed>) {
-        match seed {
-            Some(seed) => {
-                if self.cap == seed.cap {
-                    self.slots.copy_from_slice(&seed.slots);
-                } else {
-                    self.slots = HugeTable::from_slice(&seed.slots);
-                }
-                self.cap = seed.cap;
-                self.mask = seed.cap - 1;
-                self.len = seed.len;
-                self.spill.clear();
-                self.spill.extend_from_slice(&seed.spill);
-                self.spill.reserve(SPILL_COPY);
-                self.seeded = true;
-                if self.long.slots.len() > (1usize << LONG_CACHE_MIN_BITS) {
-                    self.long = self.long.fresh();
-                } else {
-                    self.long.clear();
-                }
-            }
-            None if self.cap > (1usize << PRETOKEN_CACHE_MIN_BITS)
-                || self.long.slots.len() > (1usize << LONG_CACHE_MIN_BITS) =>
-            {
-                let (max_cap, long) = (self.max_cap, self.long.fresh());
-                *self = Self::new();
-                (self.max_cap, self.long) = (max_cap, long);
-            }
-            None => self.clear(),
+    /// meaningless now. A grown table is dropped for a fresh minimum-size one:
+    /// clearing up to 64 MiB would cost the new model's first encode more than
+    /// filling a new 2 MiB, and the new model starts from a compact table.
+    fn reset_for(&mut self, bpe_id: usize, seed_cap: usize) {
+        if self.cap > (1usize << PRETOKEN_CACHE_MIN_BITS)
+            || self.long.slots.len() > (1usize << LONG_CACHE_MIN_BITS)
+        {
+            let (max_cap, long) = (self.max_cap, self.long.fresh());
+            *self = Self::new();
+            (self.max_cap, self.long) = (max_cap, long);
+        } else {
+            self.clear();
         }
         self.bpe_id = bpe_id;
+        // At its largest a table fills up before it clears.
+        self.seed_cap = seed_cap.min(self.max_cap);
+    }
+
+    #[inline(always)]
+    fn seeded(&self) -> bool {
+        self.seed_cap != 0
     }
 
     /// Pack ≤15 pretoken bytes + length into a nonzero `u128`, or `None` if the
@@ -1069,11 +1047,20 @@ impl PretokenCache {
         }
     }
 
+    /// Whether one more entry calls for growing (or clearing) the table. While it is
+    /// smaller than the seed behind it, it grows at a third full, as the seed itself
+    /// is sized: the hot loop probes only an entry's home slot.
+    #[inline(always)]
+    fn is_full(&self) -> bool {
+        let n = self.len + 1;
+        n * 4 > self.cap * 3 || (self.cap < self.seed_cap && n * 3 > self.cap)
+    }
+
     /// Insert a key known to be absent at `vacancy`, the empty slot its probe
     /// chain ended on (from [`Self::get_or_vacancy`], with no insert in between).
     #[inline(always)]
     fn insert_at(&mut self, k: u128, hash: u64, vacancy: usize, ids: &[u32]) {
-        if (self.len + 1) * 4 > self.cap * 3 {
+        if self.is_full() {
             // Growing rehashes everything; the vacancy is stale.
             self.insert_by_key(k, hash, ids);
             return;
@@ -1096,7 +1083,7 @@ impl PretokenCache {
 
     #[inline(always)]
     fn insert_by_key(&mut self, k: u128, hash: u64, ids: &[u32]) {
-        if (self.len + 1) * 4 > self.cap * 3 {
+        if self.is_full() {
             self.grow_or_clear();
         }
         let e = Self::build_entry(&mut self.spill, k, ids);
@@ -1809,7 +1796,8 @@ const PROBE_AHEAD: usize = 16;
 /// Spans ahead at which [`Bpe::probe_emit`] peeks at a span's (by then
 /// prefetched) cache slot: a predicted miss gets its [`FoldTable`] lines
 /// prefetched, so the probe a miss starts with is not a cold load. Smaller than
-/// [`PROBE_AHEAD`], so the peeked slot has arrived.
+/// [`PROBE_AHEAD`], so the peeked slot has arrived. Not for a seeded cache, whose
+/// misses start in the [`Bpe::pt_seed`]: peeking for that slowed warm text by ~6%.
 const PEEK_AHEAD: usize = 8;
 
 /// A chunk of harvested spans (see [`Bpe::tokenize_scanned_segment`]), with
@@ -2501,8 +2489,10 @@ pub struct Bpe {
     shared_texts: OnceLock<SharedTexts>,
     /// Cross-thread second level of the fused path's pretoken cache (lazy).
     shared_pt: OnceLock<SharedPretokenCache>,
-    /// The fused path's pretoken-cache seed (lazy; `None`: nothing to seed).
-    pt_seed: OnceLock<Option<Arc<PtSeed>>>,
+    /// Every whole short vocab word with what a miss on it computes
+    /// ([`Self::miss_value_into`]), read by all threads: a seeded cache's misses look
+    /// here before they merge. `None`: there are no such words.
+    pt_seed: OnceLock<Option<Arc<PretokenCache>>>,
     id_to_token: Vec<String>,
     token_to_id: FxHashMap<String, u32>,
     byte_to_initial_token: [u32; 256],
@@ -3290,7 +3280,7 @@ impl Bpe {
 
     /// What a cold miss on the inline-packable pretoken `text` (packed as `key`)
     /// encodes to, exactly as [`Self::process_miss`] computes it: its whole-token
-    /// fold under `ignore_merges`, else its BPE merge. The cache seed's values,
+    /// fold under `ignore_merges`, else its BPE merge. The seed's values,
     /// so a seeded entry is bit-identical to the miss it replaces.
     #[inline(always)]
     fn miss_value_into(&self, text: &str, key: u128, hash: u64, out: &mut Vec<u32>) -> Result<()> {
@@ -3309,12 +3299,12 @@ impl Bpe {
 
     /// Bind this thread's pretoken cache (`TL_FUSED_CACHE`) to this model.
     ///
-    /// A seeded cache is costly to rebuild — a copy of the seed (16 MiB for GLM)
-    /// and a pass over the merge tables, ~1 ms — so the one this thread leaves is
-    /// parked, up to [`PARKED_CACHES`] of them, and resumed when the thread comes
-    /// back to its model: a thread alternating between models rebuilds each one's
-    /// cache once, not at every switch. An unseeded cache (a parallel job's worker)
-    /// is reset in place, as it is cheap to. A new binding is seeded outside
+    /// A seeded cache is worth keeping: it holds the words this thread has seen,
+    /// and binding a new one passes over the merge tables (~0.4 ms). So the one this
+    /// thread leaves is parked, up to [`PARKED_CACHES`] of them, and resumed when
+    /// the thread comes back to its model: a thread alternating between models
+    /// rebuilds each one's cache once, not at every switch. An unseeded cache (a
+    /// parallel job's worker) is reset in place. A new binding is seeded outside
     /// parallel jobs ([`Self::pt_seed`]), then the merge tables warmed
     /// ([`Self::warm_merge_tables`]).
     fn bind_cache(&self, cache: &mut PretokenCache) {
@@ -3327,14 +3317,14 @@ impl Bpe {
             let is_resumed = resumed.is_some();
             let next = match resumed {
                 Some(c) => Some(c),
-                // Recycle the least recently used parked cache's allocation.
-                None if cache.seeded && parked.len() >= PARKED_CACHES => parked.pop(),
-                None if cache.seeded => Some(PretokenCache::new()),
+                // Take over the least recently used parked cache.
+                None if cache.seeded() && parked.len() >= PARKED_CACHES => parked.pop(),
+                None if cache.seeded() => Some(PretokenCache::new()),
                 None => None,
             };
             if let Some(next) = next {
                 let left = std::mem::replace(cache, next);
-                if left.seeded {
+                if left.seeded() {
                     parked.insert(0, left);
                 }
             }
@@ -3343,21 +3333,21 @@ impl Bpe {
         if resumed {
             return;
         }
-        let seed = self.pt_seed();
-        cache.reset_for(self.id, seed);
-        if seed.is_some() {
+        let seed_cap = self.pt_seed().map_or(0, |seed| seed.cap);
+        cache.reset_for(self.id, seed_cap);
+        if cache.seeded() {
             self.warm_merge_tables();
         }
     }
 
     /// Read one word of every cache line of the tables a cold word's merge probes.
     ///
-    /// Building the seed walks them, but copying it into the thread's cache (16
-    /// MiB) that follows pushes them out, and the merges of the first unseen words
-    /// would then wait on DRAM. A single pass over them (~10 MiB for GLM, about a
-    /// millisecond, once per thread and model) leaves them in L3, the small and
-    /// hottest tables last so they also stay in L2. GLM in tokbench's cold regime
-    /// (a fresh tokenizer, ~1 MiB encoded): +3–5%.
+    /// The merges of a thread's first unseen words would otherwise wait on DRAM: the
+    /// tokenizer was loaded a while ago, maybe on another core. A single pass over
+    /// them (~10 MiB for GLM, once per thread and model) leaves them in L3, the
+    /// small and hottest tables last so they also stay in L2. It takes ~0.4 ms; the median
+    /// of a new GLM thread's first 400 chat texts of 6,000 bytes is 24 µs with it, 26
+    /// without.
     #[inline(never)]
     fn warm_merge_tables(&self) {
         fn lines<T: Copy>(t: &[T], acc: &mut u64) {
@@ -3383,12 +3373,12 @@ impl Bpe {
         std::hint::black_box(acc);
     }
 
-    /// The model's [`PtSeed`], built on first use (`None` if it has no short
-    /// vocab entry to seed) — for a thread binding its cache outside a parallel
-    /// job. A job's workers keep unseeded caches: they share misses through
-    /// [`SharedPretokenCache`], and a seeded table per worker would cost each one
-    /// a copy and tens of MiB.
-    fn pt_seed(&self) -> Option<&PtSeed> {
+    /// The model's seed, built on first use (`None` if it has no short vocab entry),
+    /// for a thread binding its cache outside a parallel job. Caches bound within a job,
+    /// by its workers or its caller, stay unseeded: they share misses through
+    /// [`SharedPretokenCache`], and reading the seed too did not make batches measurably
+    /// faster.
+    fn pt_seed(&self) -> Option<&PretokenCache> {
         if crate::fanout::in_parallel_task() {
             return None;
         }
@@ -3397,10 +3387,16 @@ impl Bpe {
             .as_deref()
     }
 
+    /// Append the ids of a whole short vocab word, for a miss of a seeded cache.
+    #[inline(always)]
+    fn seed_get(&self, key: u128, hash: u64, out: &mut Vec<u32>) -> bool {
+        matches!(self.pt_seed.get(), Some(Some(seed)) if seed.get_by_key(key, hash, out))
+    }
+
     /// Every vocab entry whose ByteLevel text maps back to 1..=15 raw bytes of
     /// valid UTF-8 (a scanner pretoken is always whole chars), valued by
     /// [`Self::miss_value_into`], in a table at most a third full.
-    fn build_pt_seed(&self) -> Option<PtSeed> {
+    fn build_pt_seed(&self) -> Option<PretokenCache> {
         let mut inv = [u16::MAX; 324];
         for (b, &c) in BYTE_TO_CHAR.iter().enumerate() {
             inv[c as usize] = b as u16;
@@ -3426,23 +3422,11 @@ impl Bpe {
         if raws.is_empty() {
             return None;
         }
-        // At most a third full: the hot loop probes only an entry's home slot,
-        // and a seed displaced from it costs the slow path on its first hit.
+        // At most a third full: a lookup then mostly ends on the first line it reads.
         let cap = (raws.len() * 3)
             .next_power_of_two()
             .max(1 << PRETOKEN_CACHE_MIN_BITS);
-        let mut cache = PretokenCache {
-            bpe_id: 0,
-            mask: cap - 1,
-            cap,
-            len: 0,
-            slots: HugeTable::new(cap, PtEntry::empty()),
-            spill: Vec::new(),
-            long: LongCache::new(),
-            span_chunk: None,
-            seeded: false,
-            max_cap: 1 << PRETOKEN_CACHE_MAX_BITS,
-        };
+        let mut cache = PretokenCache::with_cap(cap, 1 << PRETOKEN_CACHE_MAX_BITS);
         let mut ids = Vec::new();
         for (raw, n) in &raws {
             let text = std::str::from_utf8(&raw[..*n]).expect("checked above");
@@ -3456,12 +3440,7 @@ impl Bpe {
             ids.clear();
         }
         debug_assert_eq!(cache.cap, cap, "a seed never grows its table");
-        Some(PtSeed {
-            cap,
-            len: cache.len,
-            slots: cache.slots,
-            spill: cache.spill,
-        })
+        Some(cache)
     }
 
     /// The [`FoldTable`] of an `ignore_merges` model: every vocab entry whose
@@ -3669,7 +3648,7 @@ impl Bpe {
         TL_BPE_CACHE.with(|c| {
             let mut c = c.borrow_mut();
             if c.bpe_id != self.id {
-                c.reset_for(self.id, None);
+                c.reset_for(self.id, 0);
             }
             c.insert(input, ids);
         });
@@ -4911,26 +4890,20 @@ impl Bpe {
         }
 
         let bpe_id = self.id;
-        let hit = TL_FUSED_CACHE.with(|c| {
+        let (hit, seeded) = TL_FUSED_CACHE.with(|c| {
             let mut c = c.borrow_mut();
             if c.bpe_id != bpe_id {
                 // Bound before the lookup: a resumed cache may hold it.
                 self.bind_cache(&mut c);
             }
-            c.get(raw_input, out)
+            (c.get(raw_input, out), c.seeded())
         });
         if hit {
             return Ok(());
         }
 
         let start = out.len();
-        if self.ignore_merges
-            && let Some(id) = self.whole_pretoken_id(raw_input)
-        {
-            out.push(id);
-        } else {
-            self.merge_all_raw_into(raw_input, out)?;
-        }
+        self.fused_miss_into(seeded, raw_input, out)?;
 
         let ids = &out[start..];
         TL_FUSED_CACHE.with(|c| {
@@ -4944,6 +4917,28 @@ impl Bpe {
         Ok(())
     }
 
+    /// What a pretoken missing from this thread's cache encodes to, on the paths
+    /// that take one pretoken at a time ([`Self::process_miss`] is the chunked
+    /// scanner path's).
+    #[inline]
+    fn fused_miss_into(&self, seeded: bool, text: &str, out: &mut Vec<u32>) -> Result<()> {
+        if seeded
+            && let Some(key) = PretokenCache::pack_key(text.as_bytes())
+            && self.seed_get(key, PretokenCache::hash(key), out)
+        {
+            Ok(())
+        // Also after a seed miss: of two words with one id, `id_to_token` and so the
+        // seed hold only one.
+        } else if self.ignore_merges
+            && let Some(id) = self.whole_pretoken_id(text)
+        {
+            out.push(id);
+            Ok(())
+        } else {
+            self.merge_all_raw_into(text, out)
+        }
+    }
+
     /// Fused tokenization of one already-sliced raw-text piece, consulting and
     /// populating the given thread-local cache plus the shared cache. Shared by
     /// the split-based and range-based batch entry points.
@@ -4954,13 +4949,7 @@ impl Bpe {
         }
 
         let start = out.len();
-        if self.ignore_merges
-            && let Some(id) = self.whole_pretoken_id(text)
-        {
-            out.push(id);
-        } else {
-            self.merge_all_raw_into(text, out)?;
-        }
+        self.fused_miss_into(cache.seeded(), text, out)?;
         cache.insert(text, &out[start..]);
         Ok(())
     }
@@ -4989,10 +4978,12 @@ impl Bpe {
         let start = out.len();
         #[cfg(feature = "diag")]
         let t0 = std::time::Instant::now();
-        // Keep in step with `miss_value_into` (the cache seed's values). A seeded
-        // cache already holds every fold entry, so its misses skip the probe.
-        if self.ignore_merges
-            && !cache.seeded
+        // Keep in step with `miss_value_into` (the seed's values). The seed holds
+        // every fold entry, so a seeded cache's misses skip that probe.
+        if cache.seeded() && self.seed_get(key, hash, out) {
+            // A whole vocab word: its ids are appended.
+        } else if self.ignore_merges
+            && !cache.seeded()
             && let Some(id) = self.fold.get(key, hash)
         {
             out.push(id);
@@ -5273,7 +5264,7 @@ impl Bpe {
         let (mut slots, mut mask) = (cache.slots.as_ptr(), cache.mask);
         let (mut optr, mut olen) = (out.as_mut_ptr(), out.len());
         // Fold look-ahead only where misses probe the fold (see `process_miss`).
-        let fold = (self.ignore_merges && !cache.seeded).then_some(&self.fold);
+        let fold = (self.ignore_merges && !cache.seeded()).then_some(&self.fold);
         for p in &chunk.p[..PROBE_AHEAD] {
             // SAFETY: `hash & mask < slots.len()`; a prefetch reads nothing.
             prefetch_read(unsafe { slots.add(p.hash as usize & mask) } as *const u8);
@@ -6252,7 +6243,7 @@ mod tests {
     }
 
     /// A thread moving between models parks each one's seeded cache and resumes
-    /// it on coming back (entries and all, no reseed); past `PARKED_CACHES` the
+    /// it on coming back (entries and all); past `PARKED_CACHES` the
     /// least recently used one is recycled. Every encode stays exact.
     #[test]
     fn switching_models_resumes_parked_caches() {
@@ -6261,7 +6252,7 @@ mod tests {
         let bound = || {
             TL_FUSED_CACHE.with(|c| {
                 let c = c.borrow();
-                (c.bpe_id, c.seeded, c.len)
+                (c.bpe_id, c.seeded(), c.len)
             })
         };
         let parked =
@@ -6271,7 +6262,7 @@ mod tests {
             m.tokenize_into_fused(s, &mut out).unwrap();
             out
         };
-        // Model 0 caches a pretoken past its seed (not a vocab entry).
+        // Model 0 caches a pretoken that is not a vocab entry.
         assert_eq!(encode(&models[0], "abcdab"), vec![6, 4]);
         let (id, seeded, len0) = bound();
         assert_eq!((id, seeded), (models[0].id, true));
@@ -6294,6 +6285,70 @@ mod tests {
         assert_eq!(parked(), ids);
         assert_eq!(encode(&models[0], "abcdab"), vec![6, 4]);
         assert_eq!(bound().0, models[0].id);
+    }
+
+    /// Threads encode from the model's one seed: right ids for words the merges form,
+    /// do not form, and for words not in the vocab, and no thread's own cache grows.
+    #[test]
+    fn threads_share_one_seed() {
+        use crate::pre_tokenizers::scan::ScanKind;
+        // No merge forms "abcba": a miss gives four ids, one more than fit inline.
+        let vocab: Vocab = [("a", 0), ("b", 1), ("c", 2), ("ab", 3), ("abcba", 4)]
+            .into_iter()
+            .map(|(s, id)| (s.to_string(), id))
+            .collect();
+        for ignore_merges in [false, true] {
+            let merge_map = parse_merges(&vocab, &[Value::String("a b".into())], 0).unwrap();
+            let mut bpe = Bpe::new(&vocab, merge_map).unwrap();
+            if ignore_merges {
+                bpe.ignore_merges = true;
+                bpe.fold = bpe.build_fold();
+            }
+            let whole = if ignore_merges {
+                vec![4]
+            } else {
+                vec![3, 2, 1, 0]
+            };
+            std::thread::scope(|s| {
+                for scanned in [false, true] {
+                    let (bpe, whole) = (&bpe, &whole);
+                    s.spawn(move || {
+                        for (w, ids) in [("ab", &vec![3]), ("abcba", whole), ("abab", &vec![3, 3])]
+                        {
+                            let mut out = Vec::new();
+                            if scanned {
+                                bpe.tokenize_scanned_segment(ScanKind::Cl100k, w, &mut out)
+                            } else {
+                                bpe.tokenize_into_fused(w, &mut out)
+                            }
+                            .unwrap();
+                            assert_eq!(&out, ids, "{w}");
+                        }
+                        TL_FUSED_CACHE.with(|c| {
+                            let c = c.borrow();
+                            assert_eq!((c.len, c.cap), (3, 1 << PRETOKEN_CACHE_MIN_BITS));
+                        });
+                    });
+                }
+            });
+        }
+    }
+
+    /// A thread's table grows at a third full while it is smaller than the model's
+    /// seed, and at three quarters otherwise.
+    #[test]
+    fn a_table_smaller_than_the_seed_grows_early() {
+        let cap = 1 << PRETOKEN_CACHE_MIN_BITS;
+        for (seed_cap, held) in [(0, cap * 3 / 4), (cap, cap * 3 / 4), (2 * cap, cap / 3)] {
+            let mut cache = PretokenCache::new();
+            cache.reset_for(1, seed_cap);
+            for i in 0..held {
+                cache.insert(&i.to_string(), &[i as u32]);
+            }
+            assert_eq!(cache.cap, cap, "seed_cap {seed_cap}");
+            cache.insert("one more", &[0]);
+            assert_eq!(cache.cap, 2 * cap, "seed_cap {seed_cap}");
+        }
     }
 
     #[test]
