@@ -6334,6 +6334,23 @@ mod tests {
         }
     }
 
+    /// A thread's table grows at a third full while it is smaller than the model's
+    /// seed, and at three quarters otherwise.
+    #[test]
+    fn a_table_smaller_than_the_seed_grows_early() {
+        let cap = 1 << PRETOKEN_CACHE_MIN_BITS;
+        for (seed_cap, held) in [(0, cap * 3 / 4), (cap, cap * 3 / 4), (2 * cap, cap / 3)] {
+            let mut cache = PretokenCache::new();
+            cache.reset_for(1, seed_cap);
+            for i in 0..held {
+                cache.insert(&i.to_string(), &[i as u32]);
+            }
+            assert_eq!(cache.cap, cap, "seed_cap {seed_cap}");
+            cache.insert("one more", &[0]);
+            assert_eq!(cache.cap, 2 * cap, "seed_cap {seed_cap}");
+        }
+    }
+
     #[test]
     fn vocab_with_skipped_ids_builds() {
         // Yi-1.5 has no tokens at some IDs; HF loads it, so must we.
