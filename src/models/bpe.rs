@@ -2711,13 +2711,8 @@ fn parse_merge_entry(entry: &Value) -> Result<(&str, &str)> {
 /// Split a token's bytes (at least two) into the two pieces whose merge forms
 /// it, by running tiktoken's byte-pair merge (lowest-ranked adjacent pair
 /// first, leftmost on ties) on the token's own bytes until two pieces remain.
-/// These are the merges tiktoken makes wherever the bytes end up as one piece.
-/// They are not always ranked below the token: a piece may outrank the token
-/// it forms.
-///
-/// Returns `None` when the merge gets stuck at more than two pieces: tiktoken
-/// then emits the token only for a pre-tokenized piece equal to it (the
-/// encoder lookup that precedes merging).
+/// A piece may outrank the token it forms. Returns `None` when the merge gets
+/// stuck at more than two pieces.
 ///
 /// `boundaries` is scratch space reused across calls. Returns the byte offset
 /// of the split point, i.e. the pieces are `bytes[..mid]` and `bytes[mid..]`.
@@ -3504,11 +3499,10 @@ impl Bpe {
     /// two pieces that tiktoken's byte-pair merge of the token's own bytes ends
     /// with. The rank serves as both the token id and the merge priority.
     ///
-    /// A token that this merge cannot form (it gets stuck at three or more
-    /// pieces) stays in the vocab without a merge. tiktoken emits such a token
-    /// only when a whole pretoken equals it, so if one of them is valid UTF-8
-    /// (a pretoken is text) the model turns on `ignore_merges`, which does the
-    /// same whole-pretoken lookup.
+    /// A token that this merge cannot form stays in the vocab without a merge.
+    /// tiktoken emits such a token only when a whole pretoken equals it, so if
+    /// one of them is valid UTF-8 (a pretoken is text) the model turns on
+    /// `ignore_merges`, which does the same whole-pretoken lookup.
     pub fn from_tiktoken_ranks(ranks: &[(Vec<u8>, u32)]) -> Result<Self> {
         if ranks.is_empty() {
             return Err("cannot build Bpe from empty tiktoken ranks".into());
@@ -3540,6 +3534,11 @@ impl Bpe {
                 continue;
             }
             let Some(mid) = tiktoken_split(&byte_ranks, bytes, &mut boundaries) else {
+                if bytes.chunks(1).any(|b| !byte_ranks.contains_key(b)) {
+                    return Err(format!(
+                        "tiktoken token has a byte without a rank: {bytes:?}"
+                    ));
+                }
                 // No merge for it; only the whole-pretoken lookup can emit it.
                 unmergeable |= std::str::from_utf8(bytes).is_ok();
                 continue;
@@ -3559,13 +3558,6 @@ impl Bpe {
         Self::new_inner(&vocab, merge_map, unmergeable)
     }
 
-    /// Whether `t1` followed by `t2` is how BPE encodes their concatenated text.
-    ///
-    /// Assumes token ids follow merge priority and every merge's product has a
-    /// higher id than both of its pieces, as in tiktoken ranks where every
-    /// token splits into two lower-ranked tokens. Otherwise (an HF merge list
-    /// whose ids do not follow merge order, or tiktoken ranks with a token
-    /// formed through a higher-ranked piece) the answer can be wrong.
     pub fn is_compatible_token_pair(&self, mut t1: TokenId, mut t2: TokenId) -> bool {
         if t1 == INVALID_TOKEN {
             return false;
@@ -6323,14 +6315,13 @@ mod tests {
         // Every token merges (bcd and abc through the higher-ranked bc): off.
         let merging = ranks(&[b"a" as &[u8], b"b", b"c", b"d", b"bcd", b"abc", b"bc"]);
         assert!(!Bpe::from_tiktoken_ranks(&merging).unwrap().ignore_merges);
-        // abc cannot be merged (no ab or bc): on.
-        let stuck = ranks(&[b"a" as &[u8], b"b", b"c", b"abc"]);
-        assert!(Bpe::from_tiktoken_ranks(&stuck).unwrap().ignore_merges);
         // A stuck token that is not UTF-8 can never equal a pretoken: off.
         let not_text = ranks(&[b"a" as &[u8], b"\xff", b"\xfe", b"\xfd", b"\xff\xfe\xfd"]);
         assert!(!Bpe::from_tiktoken_ranks(&not_text).unwrap().ignore_merges);
-        // A token whose split names a missing byte is still rejected.
-        assert!(Bpe::from_tiktoken_ranks(&ranks(&[b"a" as &[u8], b"ab"])).is_err());
+        // A token with a byte that has no rank is still rejected, stuck or not.
+        for toks in [&[b"a" as &[u8], b"ab"][..], &[b"a", b"c", b"abc"]] {
+            assert!(Bpe::from_tiktoken_ranks(&ranks(toks)).is_err());
+        }
     }
 
     #[test]

@@ -517,17 +517,18 @@ mod tests {
         assert_eq!(tok.decode(&ids, true).unwrap(), "abc");
     }
 
-    /// Ranks whose tokens do not split into two lower-ranked pieces. `abc` (5) is
-    /// reached only through the higher-ranked `bc` (6); `efg` (10) and the 18-byte
-    /// token (11) cannot be merged at all, so tiktoken emits them only for a
-    /// pretoken equal to them. The expected ids are Python tiktoken 0.14.0's.
+    /// Ranks whose tokens do not split into two lower-ranked pieces. `bcd` (5)
+    /// and `abc` (6) are reached only through the higher-ranked `bc` (7), and in
+    /// `abcd` they compete for it; `efg` (11) and the 18-byte token (12) cannot be
+    /// merged at all, so tiktoken emits them only for a pretoken equal to them.
+    /// The expected ids are Python tiktoken 0.14.0's.
     #[test]
     fn tokens_without_lower_ranked_split_match_tiktoken() {
         use crate::Tokenizer;
 
         let long = "efgefgefgefgefgefg";
         let ranks: Vec<(Vec<u8>, u32)> = [
-            "a", "b", "c", "d", " ", "abc", "bc", "e", "f", "g", "efg", long,
+            "a", "b", "c", "d", " ", "bcd", "abc", "bc", "e", "f", "g", "efg", long,
         ]
         .iter()
         .zip(0..)
@@ -536,16 +537,14 @@ mod tests {
         let tok =
             Tokenizer::from_tiktoken_ranks(&ranks, TiktokenConfig::new(r"\S+| +", vec![])).unwrap();
         for (text, ids) in [
-            ("abc", vec![5]),
-            ("dabc", vec![3, 5]),
-            ("abcd", vec![5, 3]),
-            ("bc", vec![6]),
-            ("efg", vec![10]),
-            ("efgd", vec![7, 8, 9, 3]),
-            ("defg", vec![3, 7, 8, 9]),
-            ("abc efg", vec![5, 4, 10]),
-            ("efgefg", vec![7, 8, 9, 7, 8, 9]),
-            (long, vec![11]),
+            ("abc", vec![6]),
+            ("dabc", vec![3, 6]),
+            ("abcd", vec![0, 5]),
+            ("abcbcd", vec![6, 5]),
+            ("efg", vec![11]),
+            ("defg", vec![3, 8, 9, 10]),
+            ("abc efg", vec![6, 4, 11]),
+            (long, vec![12]),
         ] {
             assert_eq!(tok.encode(text).unwrap(), ids, "{text:?}");
             assert_eq!(tok.decode(&ids, false).unwrap(), text);

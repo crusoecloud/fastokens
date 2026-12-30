@@ -1019,9 +1019,7 @@ impl Tokenizer {
     /// tokens → split on the regex → fused byte-level BPE → ByteLevel decode.
     ///
     /// As in tiktoken, a pretoken that is itself a token encodes to that token
-    /// even when merging its bytes cannot form it. When the ranks hold such a
-    /// token, every pretoken is first looked up whole (the BPE model's
-    /// `ignore_merges`); otherwise the lookup would change nothing and is skipped.
+    /// even when merging its bytes cannot form it.
     ///
     /// Each special token becomes a literal (unnormalized, non-stripping) added
     /// token marked special. To carry per-token `lstrip` / `rstrip` / `special`
@@ -1047,8 +1045,7 @@ impl Tokenizer {
         Self::from_tiktoken_ranks_with_added_tokens(ranks, &config.pattern, &added_configs)
     }
 
-    /// Like [`Self::from_tiktoken_ranks`] (including its whole-pretoken lookup
-    /// for tokens that merging cannot form), but takes fully-specified added
+    /// Like [`Self::from_tiktoken_ranks`], but takes fully-specified added
     /// tokens instead of `(content, id)` pairs.
     ///
     /// Use this when the model declares per-token flags — typically via
