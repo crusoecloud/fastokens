@@ -1018,6 +1018,9 @@ impl Tokenizer {
     /// (see [`TiktokenConfig`]). The resulting pipeline is: split special
     /// tokens → split on the regex → fused byte-level BPE → ByteLevel decode.
     ///
+    /// As in tiktoken, a pretoken that is itself a token encodes to that token
+    /// even when merging its bytes cannot form it.
+    ///
     /// Each special token becomes a literal (unnormalized, non-stripping) added
     /// token marked special. To carry per-token `lstrip` / `rstrip` / `special`
     /// flags through instead — as declared in a model's `added_tokens_decoder` —

@@ -2708,29 +2708,29 @@ fn parse_merge_entry(entry: &Value) -> Result<(&str, &str)> {
     }
 }
 
-/// Split a token's bytes into the two lower-ranked pieces that merge to form
-/// it, using the tiktoken byte-pair-merge algorithm capped at `max_rank`.
+/// Split a token's bytes (at least two) into the two pieces whose merge forms
+/// it, by running tiktoken's byte-pair merge (lowest-ranked adjacent pair
+/// first, leftmost on ties) on the token's own bytes until two pieces remain.
+/// A piece may outrank the token it forms. Returns `None` when the merge gets
+/// stuck at more than two pieces.
 ///
 /// `boundaries` is scratch space reused across calls. Returns the byte offset
 /// of the split point, i.e. the pieces are `bytes[..mid]` and `bytes[mid..]`.
 fn tiktoken_split(
     byte_ranks: &HashMap<&[u8], u32>,
     bytes: &[u8],
-    max_rank: u32,
     boundaries: &mut Vec<usize>,
-) -> Result<usize> {
+) -> Option<usize> {
+    debug_assert!(bytes.len() >= 2);
     boundaries.clear();
     boundaries.extend(0..=bytes.len());
 
-    // Repeatedly merge the lowest-ranked adjacent pair whose rank is below
-    // this token's own rank, exactly as tiktoken's `_byte_pair_merge` does.
-    loop {
+    while boundaries.len() > 3 {
         let mut best_rank = u32::MAX;
         let mut best = usize::MAX;
-        for i in 0..boundaries.len().saturating_sub(2) {
+        for i in 0..boundaries.len() - 2 {
             let pair = &bytes[boundaries[i]..boundaries[i + 2]];
             if let Some(&rank) = byte_ranks.get(pair)
-                && rank < max_rank
                 && rank < best_rank
             {
                 best_rank = rank;
@@ -2738,18 +2738,12 @@ fn tiktoken_split(
             }
         }
         if best == usize::MAX {
-            break;
+            return None;
         }
         boundaries.remove(best + 1);
     }
-
-    if boundaries.len() != 3 {
-        return Err(format!(
-            "tiktoken token did not decompose into 2 pieces (got {}): {bytes:?}",
-            boundaries.len() - 1
-        ));
-    }
-    Ok(boundaries[1])
+    // Two pieces left: their pair is the token itself.
+    Some(boundaries[1])
 }
 
 impl Bpe {
@@ -3501,9 +3495,13 @@ impl Bpe {
     /// The ranks are converted into the byte-level BPE representation used
     /// internally: each token's bytes are mapped through the GPT-2
     /// byte-to-unicode table to form the vocab key, and the merge list is
-    /// regenerated from the ranks (splitting each multi-byte token into the two
-    /// lower-ranked pieces that form it, exactly as tiktoken does). The rank
-    /// serves as both the token id and the merge priority.
+    /// regenerated from the ranks: each multi-byte token gets one merge, of the
+    /// two pieces that tiktoken's byte-pair merge of the token's own bytes ends
+    /// with. The rank serves as both the token id and the merge priority.
+    ///
+    /// A token that this merge cannot form, as some in Qwen4, stays in the vocab
+    /// without a merge. tiktoken emits it only when a whole pretoken equals it,
+    /// so the model then turns on `ignore_merges`, which does the same lookup.
     pub fn from_tiktoken_ranks(ranks: &[(Vec<u8>, u32)]) -> Result<Self> {
         if ranks.is_empty() {
             return Err("cannot build Bpe from empty tiktoken ranks".into());
@@ -3529,11 +3527,21 @@ impl Bpe {
         // Regenerate the merge list from the ranks.
         let mut merge_map = ParsedMergeMap::with_capacity(ranks.len());
         let mut boundaries: Vec<usize> = Vec::new();
+        let mut unmergeable = false;
         for (bytes, rank) in ranks {
             if bytes.len() < 2 {
                 continue;
             }
-            let mid = tiktoken_split(&byte_ranks, bytes, *rank, &mut boundaries)?;
+            let Some(mid) = tiktoken_split(&byte_ranks, bytes, &mut boundaries) else {
+                if bytes.chunks(1).any(|b| !byte_ranks.contains_key(b)) {
+                    return Err(format!(
+                        "tiktoken token has a byte without a rank: {bytes:?}"
+                    ));
+                }
+                // No merge for it; only the whole-pretoken lookup can emit it.
+                unmergeable = true;
+                continue;
+            };
             let (left, right) = bytes.split_at(mid);
             let (Some(&left_id), Some(&right_id)) = (byte_ranks.get(left), byte_ranks.get(right))
             else {
@@ -3544,7 +3552,9 @@ impl Bpe {
             merge_map.insert((left_id, right_id), (*rank, *rank));
         }
 
-        Self::new(&vocab, merge_map)
+        // Without such a token the whole-pretoken lookup changes nothing (merging
+        // a token's bytes gives the token), so keep the faster ordinary path.
+        Self::new_inner(&vocab, merge_map, unmergeable)
     }
 
     pub fn is_compatible_token_pair(&self, mut t1: TokenId, mut t2: TokenId) -> bool {

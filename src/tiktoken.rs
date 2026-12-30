@@ -517,6 +517,41 @@ mod tests {
         assert_eq!(tok.decode(&ids, true).unwrap(), "abc");
     }
 
+    /// Ranks whose tokens do not split into two lower-ranked pieces. `bcd` (5)
+    /// and `abc` (6) are reached only through the higher-ranked `bc` (7), and in
+    /// `abcd` they compete for it; `efg` (11) and the 18-byte token (12) cannot be
+    /// merged at all, so tiktoken emits them only for a pretoken equal to them.
+    /// The expected ids are Python tiktoken 0.14.0's.
+    #[test]
+    fn tokens_without_lower_ranked_split_match_tiktoken() {
+        use crate::Tokenizer;
+
+        let long = "efgefgefgefgefgefg";
+        let ranks: Vec<(Vec<u8>, u32)> = [
+            "a", "b", "c", "d", " ", "bcd", "abc", "bc", "e", "f", "g", "efg", long, "aa",
+        ]
+        .iter()
+        .zip(0..)
+        .map(|(s, r)| (s.as_bytes().to_vec(), r))
+        .collect();
+        let tok =
+            Tokenizer::from_tiktoken_ranks(&ranks, TiktokenConfig::new(r"\S+| +", vec![])).unwrap();
+        for (text, ids) in [
+            ("abc", vec![6]),
+            ("dabc", vec![3, 6]),
+            ("abcd", vec![0, 5]),
+            ("abcbcd", vec![6, 5]),
+            ("aabc", vec![0, 6]),
+            ("efg", vec![11]),
+            ("defg", vec![3, 8, 9, 10]),
+            ("abc efg", vec![6, 4, 11]),
+            (long, vec![12]),
+        ] {
+            assert_eq!(tok.encode(text).unwrap(), ids, "{text:?}");
+            assert_eq!(tok.decode(&ids, false).unwrap(), text);
+        }
+    }
+
     /// The opt-in prefix cache returns results bit-identical to the uncached
     /// path — for exact repeats, for inputs sharing a byte prefix with a cached
     /// one (the shared-system-prompt case), and across an LRU of prefixes —
