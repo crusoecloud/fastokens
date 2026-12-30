@@ -810,7 +810,10 @@ impl PretokenCache {
 
     /// A cache that grows to at most `1 << max_bits` slots.
     fn with_max_bits(max_bits: usize) -> Self {
-        let cap = 1usize << PRETOKEN_CACHE_MIN_BITS;
+        Self::with_cap(1 << PRETOKEN_CACHE_MIN_BITS, 1 << max_bits)
+    }
+
+    fn with_cap(cap: usize, max_cap: usize) -> Self {
         Self {
             bpe_id: 0,
             mask: cap - 1,
@@ -821,11 +824,12 @@ impl PretokenCache {
             long: LongCache::new(),
             span_chunk: None,
             seed_cap: 0,
-            max_cap: 1 << max_bits,
+            max_cap,
         }
     }
 
     fn clear(&mut self) {
+        // A new cache is bound through here too: no pass over its empty 2 MiB.
         if self.len > 0 {
             for e in self.slots.iter_mut() {
                 e.key = 0;
@@ -3313,7 +3317,7 @@ impl Bpe {
             let is_resumed = resumed.is_some();
             let next = match resumed {
                 Some(c) => Some(c),
-                // Reuse the least recently used parked cache in place of a new one.
+                // Take over the least recently used parked cache.
                 None if cache.seeded() && parked.len() >= PARKED_CACHES => parked.pop(),
                 None if cache.seeded() => Some(PretokenCache::new()),
                 None => None,
@@ -3329,7 +3333,7 @@ impl Bpe {
         if resumed {
             return;
         }
-        let seed_cap = self.pt_seed().map_or(0, |seed| seed.slots.len());
+        let seed_cap = self.pt_seed().map_or(0, |seed| seed.cap);
         cache.reset_for(self.id, seed_cap);
         if cache.seeded() {
             self.warm_merge_tables();
@@ -3341,8 +3345,9 @@ impl Bpe {
     /// The merges of a thread's first unseen words would otherwise wait on DRAM: the
     /// tokenizer was loaded a while ago, maybe on another core. A single pass over
     /// them (~10 MiB for GLM, once per thread and model) leaves them in L3, the
-    /// small and hottest tables last so they also stay in L2. For ~0.4 ms, each of a
-    /// GLM thread's first 400 chat texts of 6,000 bytes takes 24 µs, not 26.
+    /// small and hottest tables last so they also stay in L2. It takes ~0.4 ms; the median
+    /// of a new GLM thread's first 400 chat texts of 6,000 bytes is 24 µs with it, 26
+    /// without.
     #[inline(never)]
     fn warm_merge_tables(&self) {
         fn lines<T: Copy>(t: &[T], acc: &mut u64) {
@@ -3368,24 +3373,18 @@ impl Bpe {
         std::hint::black_box(acc);
     }
 
-    /// The model's seed (`None` if it has no short vocab entry), for a thread
-    /// binding its cache outside a parallel job. A job's workers keep unseeded
-    /// caches: they share misses through [`SharedPretokenCache`], and reading the
-    /// seed too did not make batches measurably faster. Built here if
-    /// [`Self::build_shared_tables`] did not run.
+    /// The model's seed, built on first use (`None` if it has no short vocab entry),
+    /// for a thread binding its cache outside a parallel job. Caches bound within a job,
+    /// by its workers or its caller, stay unseeded: they share misses through
+    /// [`SharedPretokenCache`], and reading the seed too did not make batches measurably
+    /// faster.
     fn pt_seed(&self) -> Option<&PretokenCache> {
         if crate::fanout::in_parallel_task() {
             return None;
         }
-        self.build_shared_tables();
-        self.pt_seed.get()?.as_deref()
-    }
-
-    /// Build at load what the first encode would otherwise build while every other
-    /// thread waits for it: the seed (20 to 55 ms for a 130k to 250k vocab).
-    pub(crate) fn build_shared_tables(&self) {
         self.pt_seed
-            .get_or_init(|| self.build_pt_seed().map(Arc::new));
+            .get_or_init(|| self.build_pt_seed().map(Arc::new))
+            .as_deref()
     }
 
     /// Append the ids of a whole short vocab word, for a miss of a seeded cache.
@@ -3427,18 +3426,7 @@ impl Bpe {
         let cap = (raws.len() * 3)
             .next_power_of_two()
             .max(1 << PRETOKEN_CACHE_MIN_BITS);
-        let mut cache = PretokenCache {
-            bpe_id: 0,
-            mask: cap - 1,
-            cap,
-            len: 0,
-            slots: HugeTable::new(cap, PtEntry::empty()),
-            spill: Vec::new(),
-            long: LongCache::new(),
-            span_chunk: None,
-            seed_cap: 0,
-            max_cap: 1 << PRETOKEN_CACHE_MAX_BITS,
-        };
+        let mut cache = PretokenCache::with_cap(cap, 1 << PRETOKEN_CACHE_MAX_BITS);
         let mut ids = Vec::new();
         for (raw, n) in &raws {
             let text = std::str::from_utf8(&raw[..*n]).expect("checked above");
@@ -6303,6 +6291,7 @@ mod tests {
     /// do not form, and for words not in the vocab, and no thread's own cache grows.
     #[test]
     fn threads_share_one_seed() {
+        use crate::pre_tokenizers::scan::ScanKind;
         // No merge forms "abcba": a miss gives four ids, one more than fit inline.
         let vocab: Vocab = [("a", 0), ("b", 1), ("c", 2), ("ab", 3), ("abcba", 4)]
             .into_iter()
@@ -6321,12 +6310,18 @@ mod tests {
                 vec![3, 2, 1, 0]
             };
             std::thread::scope(|s| {
-                for _ in 0..2 {
-                    s.spawn(|| {
-                        for (w, ids) in [("ab", &vec![3]), ("abcba", &whole), ("abab", &vec![3, 3])]
+                for scanned in [false, true] {
+                    let (bpe, whole) = (&bpe, &whole);
+                    s.spawn(move || {
+                        for (w, ids) in [("ab", &vec![3]), ("abcba", whole), ("abab", &vec![3, 3])]
                         {
                             let mut out = Vec::new();
-                            bpe.tokenize_into_fused(w, &mut out).unwrap();
+                            if scanned {
+                                bpe.tokenize_scanned_segment(ScanKind::Cl100k, w, &mut out)
+                            } else {
+                                bpe.tokenize_into_fused(w, &mut out)
+                            }
+                            .unwrap();
                             assert_eq!(&out, ids, "{w}");
                         }
                         TL_FUSED_CACHE.with(|c| {
@@ -6336,33 +6331,6 @@ mod tests {
                     });
                 }
             });
-        }
-    }
-
-    /// Loading builds the seed, but only for a pipeline that reads it.
-    #[test]
-    fn loading_builds_the_seed() {
-        let built = |tok: crate::Tokenizer| {
-            let crate::models::Model::Bpe(bpe) = &tok.model;
-            bpe.pt_seed.get().is_some()
-        };
-        let config = crate::TiktokenConfig {
-            pattern: r"\p{L}+|\s+".into(),
-            special_tokens: Default::default(),
-        };
-        let ranks = [(b"a".to_vec(), 0), (b"b".to_vec(), 1), (b"ab".to_vec(), 2)];
-        assert!(built(
-            crate::Tokenizer::from_tiktoken_ranks(&ranks, config).unwrap()
-        ));
-        let gpt2 = serde_json::json!(
-            {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true}
-        );
-        for (pre_tokenizer, reads_it) in [(gpt2, true), (Value::Null, false)] {
-            let json = serde_json::json!({
-                "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "ab": 2}, "merges": ["a b"]},
-                "pre_tokenizer": pre_tokenizer,
-            });
-            assert_eq!(built(crate::Tokenizer::from_json(json).unwrap()), reads_it);
         }
     }
 
