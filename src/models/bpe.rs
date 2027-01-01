@@ -5520,8 +5520,11 @@ impl Bpe {
     /// pair preserves this model's output. Splitting assumes each piece
     /// encodes independently, which fails when `ignore_merges` looks the
     /// whole word up in the vocab (an `abcabc` entry is not `abc` twice), when
-    /// `fuse_unk` joins a run of unknown characters into one `unk_token`, or
-    /// when word affixes mark where a word starts and ends.
+    /// `fuse_unk` joins a run of unknown characters into one `unk_token`, when
+    /// an unknown character is dropped for lack of an `unk_token`, so that its
+    /// neighbors may merge, when byte-fallback tokens move ahead of an
+    /// `unk_token` before them (see [`Self::push_initial_symbols`]), or when
+    /// word affixes mark where a word starts and ends.
     pub fn splittable_bigram_bridge_table(&self) -> Option<&BigramBridgeTable> {
         // A character only becomes unk when it is not in the vocab and byte
         // fallback cannot cover one of its bytes; with every byte covered
@@ -5539,8 +5542,9 @@ impl Bpe {
                         _ => true,
                     }
             });
-        let fuses_unk = self.fuse_unk && self.unk_token.is_some() && unk_reachable;
-        (!self.ignore_merges && !fuses_unk && !self.has_word_affixes())
+        let unk_crosses_pieces =
+            unk_reachable && (self.fuse_unk || self.byte_fallback || self.unk_token.is_none());
+        (!self.ignore_merges && !unk_crosses_pieces && !self.has_word_affixes())
             .then_some(&self.bigram_bridge_table)
     }
 
