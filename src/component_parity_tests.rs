@@ -1223,10 +1223,35 @@ fn bpe_out_of_vocabulary_characters_match_huggingface() {
         &compare_encodes(&json, &["aXb", "中", "ab😀ab", "é"]),
     );
 
-    // No unk token and no byte fallback: must return (not panic).
-    let json = tiny_bpe_json(json!({"a": 0, "b": 1}), json!([]), json!({}));
-    let ours = Tokenizer::from_json(serde_json::from_str(&json).unwrap()).unwrap();
-    let _ = ours.encode("aXb");
+    // No unk token and no byte fallback (or one that lacks a byte's token): HF
+    // drops the character, and its neighbors may then merge.
+    let vocab = json!({"a": 0, "b": 1, "ab": 2, "<0x58>": 3});
+    let mut failures = Vec::new();
+    for byte_fallback in [false, true] {
+        let json = tiny_bpe_json(
+            vocab.clone(),
+            json!(["a b"]),
+            json!({"byte_fallback": byte_fallback}),
+        );
+        failures.extend(
+            compare_encodes(&json, &["aXb", "a中b", "a中中b", "中ab中", "a b", "中"])
+                .into_iter()
+                .map(|f| format!("byte_fallback={byte_fallback}{f}")),
+        );
+    }
+    assert_no_failures("dropped characters", &failures);
+
+    // With a byte's token missing, `b` is the unk token and `X` is not. HF
+    // emits the unk token after the byte tokens that follow it.
+    let json = tiny_bpe_json(
+        json!({"<unk>": 0, "a": 1, "<0x58>": 2}),
+        json!([]),
+        json!({"unk_token": "<unk>", "byte_fallback": true}),
+    );
+    assert_no_failures(
+        "unk_token and byte_fallback",
+        &compare_encodes(&json, &["bX", "XbX", "abXa", "bb"]),
+    );
 }
 
 /// A byte-level BPE whose vocab has no token for a byte, as tencent/Hy3 has
